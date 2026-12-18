@@ -523,24 +523,40 @@ inline uint64_t adaptive_k_latency_key(int batch_size, int total_rows, int ctx_b
     return (b << 24) | (r << 4) | c;
 }
 
+inline uint64_t adaptive_k_bucket_key(int batch_size, int ctx_bucket) {
+    uint64_t b = static_cast<uint64_t>(std::max(0, batch_size));
+    uint64_t c = static_cast<uint64_t>(std::clamp(ctx_bucket, 0, kAdaptiveKCtxBuckets - 1));
+    return (b << 4) | c;
+}
+
 class AdaptiveKLatencyTracker {
 public:
     static constexpr double kDefaultAlpha = 0.15;
+    static constexpr double kMinBucketScale = 0.05;
+    static constexpr double kMaxBucketScale = 20.0;
 
     explicit AdaptiveKLatencyTracker(double alpha = kDefaultAlpha)
         : alpha_(std::clamp(alpha, 0.01, 1.0)) {}
 
     double alpha() const { return alpha_; }
-    void reset() { ewma_ms_.clear(); }
+    void reset() {
+        ewma_ms_.clear();
+        bucket_scale_.clear();
+    }
 
     bool has_entry(int batch_size, int total_rows, int ctx_bucket) const {
         return ewma_ms_.find(adaptive_k_latency_key(batch_size, total_rows, ctx_bucket)) != ewma_ms_.end();
     }
 
+    double bucket_scale(int batch_size, int ctx_bucket) const {
+        auto bit = bucket_scale_.find(adaptive_k_bucket_key(batch_size, ctx_bucket));
+        return (bit != bucket_scale_.end()) ? bit->second : 1.0;
+    }
+
     double estimate_ms(int batch_size, int total_rows, int ctx_bucket, double prior_ms) const {
         auto it = ewma_ms_.find(adaptive_k_latency_key(batch_size, total_rows, ctx_bucket));
         if (it != ewma_ms_.end()) return it->second;
-        return prior_ms;
+        return scaled_prior_ms(batch_size, ctx_bucket, prior_ms);
     }
 
     double observe(int batch_size, int total_rows, int ctx_bucket, double measured_ms, double prior_ms) {
@@ -549,15 +565,32 @@ public:
         }
         uint64_t key = adaptive_k_latency_key(batch_size, total_rows, ctx_bucket);
         auto it = ewma_ms_.find(key);
-        double cur = (it != ewma_ms_.end()) ? it->second : (prior_ms > 0.0 ? prior_ms : measured_ms);
+        double cur = (it != ewma_ms_.end())
+            ? it->second
+            : ((prior_ms > 0.0 && std::isfinite(prior_ms))
+                   ? scaled_prior_ms(batch_size, ctx_bucket, prior_ms)
+                   : measured_ms);
         double next = (1.0 - alpha_) * cur + alpha_ * measured_ms;
         ewma_ms_[key] = next;
+        if (prior_ms > 0.0 && std::isfinite(prior_ms)) {
+            double ratio = std::clamp(measured_ms / prior_ms, kMinBucketScale, kMaxBucketScale);
+            uint64_t bkey = adaptive_k_bucket_key(batch_size, ctx_bucket);
+            auto bit = bucket_scale_.find(bkey);
+            double cur_scale = (bit != bucket_scale_.end()) ? bit->second : 1.0;
+            bucket_scale_[bkey] = (1.0 - alpha_) * cur_scale + alpha_ * ratio;
+        }
         return next;
     }
 
 private:
+    double scaled_prior_ms(int batch_size, int ctx_bucket, double prior_ms) const {
+        if (!(prior_ms > 0.0) || !std::isfinite(prior_ms)) return prior_ms;
+        return prior_ms * bucket_scale(batch_size, ctx_bucket);
+    }
+
     double alpha_ = kDefaultAlpha;
     std::unordered_map<uint64_t, double> ewma_ms_;
+    std::unordered_map<uint64_t, double> bucket_scale_;
 };
 
 inline double dspark_c1_tree_prior_round_ms(int total_rows, bool pruned, bool tp_sharded) {

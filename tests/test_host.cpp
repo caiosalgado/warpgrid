@@ -18078,6 +18078,31 @@ int main(int argc, char** argv) {
         int k_short_prior = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, nullptr);
         int k_short_after = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, &high_base_tracker);
         EXPECT_EQ(k_short_after, k_short_prior);
+
+        // 5. Closed-loop bandit lock-in prevention on fast GPUs (0.25x & 0.40x prior) and slow GPUs (2.5x)
+        const float low_confs[7]  = {0.65f, 0.60f, 0.55f, 0.50f, 0.45f, 0.40f, 0.35f};
+        const float high_confs[7] = {0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f, 0.93f};
+        for (double hw_scale : {0.25, 0.40, 2.50}) {
+            ink::VcapCostTracker scale_tracker;
+            // Phase 1: 20 low-confidence steps observing only small k
+            for (int s = 0; s < 20; ++s) {
+                int k = ink::select_vcap_verify_k(1, 7, 128, 2048, low_confs, 7, 1024, 1, &scale_tracker);
+                double ms = hw_scale * ink::vcap_prior_round_cost_ms(1, k + 1, 1024, 1);
+                scale_tracker.observe(1, k + 1, 1024, ms, 1);
+            }
+            // Phase 2: high-confidence step must immediately select k=7 (never locked at k=2)
+            int k_high = ink::select_vcap_verify_k(1, 7, 128, 2048, high_confs, 7, 1024, 1, &scale_tracker);
+            EXPECT_EQ(k_high, 7);
+            // Unrelated ctx_bucket (pos=65536, bucket 2) and batch_size (B=4) remain unscaled at prior
+            double prior_b4 = ink::vcap_prior_round_cost_ms(4, 5, 1024, 1);
+            EXPECT_TRUE(approx(scale_tracker.cost_ms(4, 5, 1024, 1), prior_b4, 1e-9));
+            double prior_c2 = ink::vcap_prior_round_cost_ms(1, 5, 65536, 1);
+            EXPECT_TRUE(approx(scale_tracker.cost_ms(1, 5, 65536, 1), prior_c2, 1e-9));
+            // reset() clears bucket scale back to 1.0
+            scale_tracker.reset();
+            double prior_b1 = ink::vcap_prior_round_cost_ms(1, 5, 1024, 1);
+            EXPECT_TRUE(approx(scale_tracker.cost_ms(1, 5, 1024, 1), prior_b1, 1e-9));
+        }
     });
 
     run_test("test_sampled_draft_and_lossless_spec_verify", []() {
