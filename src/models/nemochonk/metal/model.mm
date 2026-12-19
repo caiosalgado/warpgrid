@@ -2036,11 +2036,42 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             uint8_t* p_w1s = reinterpret_cast<uint8_t*>(target.exp_w1_scale.contents);
             uint8_t* p_w2 = reinterpret_cast<uint8_t*>(target.exp_w2.contents);
             uint8_t* p_w2s = reinterpret_cast<uint8_t*>(target.exp_w2_scale.contents);
-            for (int e = 0; e < cp.n_hot; ++e) {
-                st_read_nocache(st, tname_fn(e, "w1.weight"), p_w1 + (size_t)e * cp.w1_bytes, cp.w1_bytes);
-                st_read_nocache(st, tname_fn(e, "w1.weight_scale"), p_w1s + (size_t)e * cp.w1s_bytes, cp.w1s_bytes);
-                st_read_nocache(st, tname_fn(e, "w2.weight"), p_w2 + (size_t)e * cp.w2_bytes, cp.w2_bytes);
-                st_read_nocache(st, tname_fn(e, "w2.weight_scale"), p_w2s + (size_t)e * cp.w2s_bytes, cp.w2s_bytes);
+            if (cp.n_hot >= 16) {
+                const int n_workers = std::min<int>(12, cp.n_hot);
+                const int chunk = (cp.n_hot + n_workers - 1) / n_workers;
+                std::mutex err_mu;
+                std::atomic<bool> failed{false};
+                std::string err_msg;
+                auto load_worker = [&](size_t w) {
+                    int e_begin = (int)w * chunk;
+                    int e_end = std::min<int>(cp.n_hot, e_begin + chunk);
+                    for (int e = e_begin; e < e_end; ++e) {
+                        if (failed.load(std::memory_order_relaxed)) return;
+                        try {
+                            st_read_nocache(st, tname_fn(e, "w1.weight"), p_w1 + (size_t)e * cp.w1_bytes, cp.w1_bytes);
+                            st_read_nocache(st, tname_fn(e, "w1.weight_scale"), p_w1s + (size_t)e * cp.w1s_bytes, cp.w1s_bytes);
+                            st_read_nocache(st, tname_fn(e, "w2.weight"), p_w2 + (size_t)e * cp.w2_bytes, cp.w2_bytes);
+                            st_read_nocache(st, tname_fn(e, "w2.weight_scale"), p_w2s + (size_t)e * cp.w2s_bytes, cp.w2s_bytes);
+                        } catch (const std::exception& ex) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!failed.exchange(true)) err_msg = ex.what();
+                            return;
+                        }
+                    }
+                };
+                dispatch_apply((size_t)n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+                    load_worker(w);
+                });
+                if (failed.load()) {
+                    throw std::runtime_error("NemoChonk Metal routed expert load failed: " + err_msg);
+                }
+            } else {
+                for (int e = 0; e < cp.n_hot; ++e) {
+                    st_read_nocache(st, tname_fn(e, "w1.weight"), p_w1 + (size_t)e * cp.w1_bytes, cp.w1_bytes);
+                    st_read_nocache(st, tname_fn(e, "w1.weight_scale"), p_w1s + (size_t)e * cp.w1s_bytes, cp.w1s_bytes);
+                    st_read_nocache(st, tname_fn(e, "w2.weight"), p_w2 + (size_t)e * cp.w2_bytes, cp.w2_bytes);
+                    st_read_nocache(st, tname_fn(e, "w2.weight_scale"), p_w2s + (size_t)e * cp.w2s_bytes, cp.w2s_bytes);
+                }
             }
             if (cp.n_cold > 0) {
                 target.cold_cache.slot_expert.assign((size_t)cp.n_dyn_slots, -1);
