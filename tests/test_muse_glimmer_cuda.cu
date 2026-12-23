@@ -668,7 +668,7 @@ static void test_nvfp4_fused_and_tc(cudaStream_t stream) {
 }
 
 static void test_gpu_batched_sampling(cudaStream_t stream) {
-    const int B = 5;
+    const int B = 7;
     const int V = 4096;
     std::mt19937 rng(12345);
     std::normal_distribution<float> nd(0.0f, 1.5f);
@@ -699,6 +699,12 @@ static void test_gpu_batched_sampling(cudaStream_t stream) {
     h_params[2] = {1.0f, 0.95f, 0.05f, 64, -1, 0.0f, 0.61, 0, 0};
     // Row 3: Fast Path B + bias + DRY penalties
     h_params[3] = {0.8f, 0.90f, 0.0f, 0, 2049, 2.5f, 0.23, 0, 2};
+    std::fill(h_logits.begin() + 5 * V, h_logits.end(), -40.0f);
+    h_logits[5 * V] = h_logits[6 * V] = 0.0f;
+    h_logits[5 * V + 1] = 1.0f;
+    h_logits[6 * V + 1] = 1e-8f;
+    h_params[5] = {1.0f, 1.0f, 0.1f, 64, -1, 0.0f, 0.2, 0, 0};
+    h_params[6] = {1.0f, 1.0f, 0.0f, 1, -1, 0.0f, 0.2, 0, 0};
     // Row 4: Flat distribution sentinel check
     h_params[4] = {1.0f, 0.95f, 0.0f, 0, -1, 0.0f, 0.50, 0, 0};
 
@@ -755,6 +761,8 @@ static void test_gpu_batched_sampling(cudaStream_t stream) {
         snprintf(label, sizeof(label), "mg_gpu_sample_row%d_tok_%d_vs_%d", b, got[b], expected);
         check_tol(label, (got[b] == expected) ? 0.0f : 1.0f, 0.0f);
     }
+    check_tol("mg_gpu_sample_preserve_cpu_order", got[5] == -1 ? 0.0f : 1.0f, 0.0f);
+    check_tol("mg_gpu_sample_near_tie", got[6] == 1 ? 0.0f : 1.0f, 0.0f);
     check_tol("mg_gpu_sample_flat_sentinel", (got[4] == -1) ? 0.0f : 1.0f, 0.0f);
 
     cudaFree(d_logits); cudaFree(d_params); cudaFree(d_dry_toks); cudaFree(d_dry_vals); cudaFree(d_out_ids);

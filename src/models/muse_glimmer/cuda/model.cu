@@ -3438,7 +3438,6 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                     rp.bias_val = tb;
                 }
             }
-            rp.uniform_u = (rp.temp > 0.0f) ? udist(*rngs[b]) : 0.0;
             rp.dry_offset = total_dry;
             rp.dry_count = 0;
             if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
@@ -3467,6 +3466,8 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                     rp.dry_count = (int32_t)dry_pens.size();
                 }
             }
+            rp.uniform_u = mg_sample_consumes_draw(
+                rp.temp, rp.dry_count, rp.bias_tok, rp.bias_val, cfg.vocab_size) ? udist(*rngs[b]) : 0.0;
             h_sample_params_pinned[b] = rp;
         }
 
@@ -3492,7 +3493,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
             if (h_out_tokens[b] < 0) any_fallback = true;
         }
         if (any_fallback) {
-            // Ultra-rare exact host fallback for any row whose surviving nucleus exceeded kMaxCand (1024).
+            // Use the CPU reference when candidate collection or ordering is ambiguous.
             std::vector<float> row_logits((size_t)cfg.vocab_size);
             for (int b = 0; b < B; ++b) {
                 if (h_out_tokens[b] >= 0) continue;

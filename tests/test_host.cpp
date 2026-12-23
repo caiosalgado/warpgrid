@@ -40997,6 +40997,21 @@ int main(int argc, char** argv) {
         client2.stop();
         server2.stop();
     });
+    run_test("muse_glimmer_penalized_greedy_rng", []() {
+        std::mt19937 ref(42), gpu(42);
+        const float logits[] = {0, 1};
+        std::vector<std::pair<int32_t, float>> dry{{1, 0.5f}};
+        for (int step = 0; step < 4; ++step) {
+            float temp = step == 3 ? 1.0f : 0.0f;
+            int bias = step == 1 ? 0 : -1;
+            auto penalties = step == 2 ? &dry : nullptr;
+            ink::sample_token(logits, 2, temp, 1.0f, ref, 0, bias, 1, 0, 0, penalties);
+            if (ink::mg_sample_consumes_draw(temp, penalties ? 1 : 0, bias, 1, 2))
+                (void)std::uniform_real_distribution<double>(0, 1)(gpu);
+            EXPECT_TRUE(ref == gpu);
+        }
+    });
+
     run_test("muse_glimmer_b1_sampled_dispatch_and_rng_dry_transitions", []() {
         // 1. Dispatch predicate matrix: ONLY B==1 && temp>0 && tp_size==1 && !pp_enabled bypasses to T=1 CPU.
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 1.0f));

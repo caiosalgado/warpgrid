@@ -2180,7 +2180,7 @@ __global__ void mg_sample_f32_batch_kernel(
     __shared__ float sm_v[kBlock];
     __shared__ int32_t sm_i[kBlock];
     __shared__ double sm_d[kBlock];
-    __shared__ float sm_cand_w[kMaxCand];
+    __shared__ double sm_cand_w[kMaxCand];
     __shared__ int32_t sm_cand_id[kMaxCand];
     __shared__ int32_t sm_count;
     __shared__ int32_t sm_picked;
@@ -2295,7 +2295,7 @@ __global__ void mg_sample_f32_batch_kernel(
         if (w >= collect_thresh) {
             const int pos = atomicAdd(&sm_count, 1);
             if (pos < kMaxCand) {
-                sm_cand_w[pos] = (float)w;
+                sm_cand_w[pos] = w;
                 sm_cand_id[pos] = i;
             }
         }
@@ -2314,7 +2314,10 @@ __global__ void mg_sample_f32_batch_kernel(
     }
     // When min_p > 0, collect_thresh == clamped_min_p == min_p * max_w (since max_w == 1.0),
     // so every token that can survive top_k + min_p has already been collected even if n_cand < top_k.
-    if (n_cand > kMaxCand || (p.top_k > 0 && p.min_p <= 0.0f && n_cand < p.top_k && n_cand < V)) {
+    // Without nucleus sorting the CPU may retain token-ID order. The min-p
+    // prefilter can change whether partial_sort ran, so defer ambiguous rows.
+    const bool preserve_cpu_order = p.top_p >= 1.0f && (p.top_k <= 0 || n_cand <= p.top_k);
+    if (preserve_cpu_order || n_cand > kMaxCand || (p.top_k > 0 && p.min_p <= 0.0f && n_cand < p.top_k && n_cand < V)) {
         if (tid == 0) d_out_ids[b] = -1;
         return;
     }
@@ -2334,8 +2337,8 @@ __global__ void mg_sample_f32_batch_kernel(
                 const int ixj = i ^ j;
                 if (ixj > i) {
                     const bool desc = ((i & k) == 0);
-                    const float wi = sm_cand_w[i];
-                    const float wj = sm_cand_w[ixj];
+                    const double wi = sm_cand_w[i];
+                    const double wj = sm_cand_w[ixj];
                     const int32_t idi = sm_cand_id[i];
                     const int32_t idj = sm_cand_id[ixj];
                     const bool i_before_j = (wi > wj) || (wi == wj && idi < idj);
