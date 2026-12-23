@@ -365,6 +365,7 @@ private:
     void gpu_free(void* ptr);
     void release_nvfp4_weight(MuseGlimmerNvfp4Weight& w);
     void* host_pinned_alloc(size_t bytes);
+    void host_pinned_free(void* ptr);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(

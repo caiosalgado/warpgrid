@@ -130,6 +130,16 @@ void* MuseGlimmerModel::host_pinned_alloc(size_t bytes) {
     return p;
 }
 
+void MuseGlimmerModel::host_pinned_free(void* ptr) {
+    if (!ptr) return;
+    auto it = std::find(owned_pinned_allocs.begin(), owned_pinned_allocs.end(), ptr);
+    if (it != owned_pinned_allocs.end()) {
+        *it = owned_pinned_allocs.back();
+        owned_pinned_allocs.pop_back();
+    }
+    (void)cudaFreeHost(ptr);
+}
+
 __nv_bfloat16* MuseGlimmerModel::load_bf16_tensor(const std::string& name) {
     const auto& info = st.info(name);
     if (info.dtype != "BF16") {
@@ -553,7 +563,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
     if (tp_size == 1 && !pp_cfg.enabled()) {
-        d_batch_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+        d_batch_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
         const size_t total_slot_layer_ptrs = (size_t)max_slots * (size_t)cfg.num_hidden_layers;
         d_slot_k_ptrs = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(total_slot_layer_ptrs * sizeof(__nv_bfloat16*)));
         d_slot_v_ptrs = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(total_slot_layer_ptrs * sizeof(__nv_bfloat16*)));
@@ -587,9 +597,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         d_dry_toks = reinterpret_cast<int32_t*>(gpu_alloc(dry_buf_cap_ * sizeof(int32_t)));
         d_dry_vals = reinterpret_cast<float*>(gpu_alloc(dry_buf_cap_ * sizeof(float)));
 
-        h_tokens_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_slots * sizeof(int32_t)));
-        h_slots_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_slots * sizeof(int32_t)));
-        h_positions_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_slots * sizeof(int32_t)));
+        h_tokens_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
+        h_slots_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
+        h_positions_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
         h_out_ids_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_slots * sizeof(int32_t)));
         h_sample_params_pinned = reinterpret_cast<MgSampleRowParams*>(host_pinned_alloc((size_t)max_slots * sizeof(MgSampleRowParams)));
         h_dry_toks_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc(dry_buf_cap_ * sizeof(int32_t)));
@@ -2112,9 +2122,23 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, bool do_argmax, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
     bool record_ngram) {
+    if (B <= 0) return;
+    if (B > max_batch_rows_) {
+        throw std::runtime_error("forward_batch_decode_gpu: batch size exceeds max_batch_rows_");
+    }
     const int eff_begin = std::max(0, layer_begin);
     const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
                                         : std::min(layer_end, cfg.num_hidden_layers - 1);
+    if (eff_begin <= eff_end) {
+        if (!h_slots) {
+            throw std::runtime_error("forward_batch_decode_gpu: null h_slots");
+        }
+        for (int b = 0; b < B; ++b) {
+            if (h_slots[b] < 0 || h_slots[b] >= max_slots) {
+                throw std::runtime_error("forward_batch_decode_gpu: slot id out of range");
+            }
+        }
+    }
     const bool full_local = run_embed && run_lm_head &&
                             eff_begin == 0 && eff_end == cfg.num_hidden_layers - 1;
     if (record_ngram && run_embed && spec_ngram && h_tokens) {
@@ -3425,8 +3449,8 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
         std::uniform_real_distribution<double> udist(0.0, 1.0);
         for (int b = 0; b < B; ++b) {
             MgSampleRowParams rp{};
-            rp.temp = temps[b];
-            rp.top_p = top_ps[b];
+            rp.temp = temps ? temps[b] : 0.0f;
+            rp.top_p = top_ps ? top_ps[b] : 1.0f;
             rp.min_p = min_ps ? min_ps[b] : 0.0f;
             rp.top_k = top_ks ? top_ks[b] : 0;
             rp.bias_tok = -1;
@@ -3452,10 +3476,16 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                             std::memcpy(new_h_toks, h_dry_toks_pinned, (size_t)total_dry * sizeof(int32_t));
                             std::memcpy(new_h_vals, h_dry_vals_pinned, (size_t)total_dry * sizeof(float));
                         }
+                        int32_t* new_d_toks = reinterpret_cast<int32_t*>(gpu_alloc(new_cap * sizeof(int32_t)));
+                        float* new_d_vals = reinterpret_cast<float*>(gpu_alloc(new_cap * sizeof(float)));
+                        host_pinned_free(h_dry_toks_pinned);
+                        host_pinned_free(h_dry_vals_pinned);
+                        gpu_free(d_dry_toks);
+                        gpu_free(d_dry_vals);
                         h_dry_toks_pinned = new_h_toks;
                         h_dry_vals_pinned = new_h_vals;
-                        d_dry_toks = reinterpret_cast<int32_t*>(gpu_alloc(new_cap * sizeof(int32_t)));
-                        d_dry_vals = reinterpret_cast<float*>(gpu_alloc(new_cap * sizeof(float)));
+                        d_dry_toks = new_d_toks;
+                        d_dry_vals = new_d_vals;
                         dry_buf_cap_ = new_cap;
                     }
                     for (const auto& kv : dry_pens) {
@@ -3466,8 +3496,8 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                     rp.dry_count = (int32_t)dry_pens.size();
                 }
             }
-            rp.uniform_u = mg_sample_consumes_draw(
-                rp.temp, rp.dry_count, rp.bias_tok, rp.bias_val, cfg.vocab_size) ? udist(*rngs[b]) : 0.0;
+            rp.uniform_u = (rngs && rngs[b] && mg_sample_consumes_draw(
+                rp.temp, rp.dry_count, rp.bias_tok, rp.bias_val, cfg.vocab_size)) ? udist(*rngs[b]) : 0.0;
             h_sample_params_pinned[b] = rp;
         }
 

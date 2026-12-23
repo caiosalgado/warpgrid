@@ -2216,7 +2216,7 @@ __global__ void mg_sample_f32_batch_kernel(
         return;
     }
 
-    const double inv_t = 1.0 / (double)p.temp;
+    const double inv_t = (double)(1.0f / p.temp);
     const double clamped_min_p = (p.min_p > 0.0f) ? fmin(1.0, (double)p.min_p) : 0.0;
     const bool no_sort_path = (p.top_k <= 0 && p.top_p >= 1.0f);
 
