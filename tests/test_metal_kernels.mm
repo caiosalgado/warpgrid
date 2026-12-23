@@ -122,9 +122,9 @@ struct MetalCtx {
         return p;
     }
 
-    id<MTLComputePipelineState> pso_const_u32(const char* name, uint32_t const0) {
+    id<MTLComputePipelineState> pso_const_u32(const char* name, uint32_t const0, NSUInteger index = 0) {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        [cv setConstantValue:&const0 type:MTLDataTypeUInt atIndex:0];
+        [cv setConstantValue:&const0 type:MTLDataTypeUInt atIndex:index];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
         if (!fn) {
@@ -11546,11 +11546,11 @@ int main() {
             auto p_post_res = g_ctx.pso("mg_centered_rmsnorm_residual_add");
             auto p_post_pre = g_ctx.pso("mg_post_norm_res_pre_norm");
             auto p_gemv1 = g_ctx.pso("mg_nvfp4_gemv_t1");
-            auto p_gemvm = g_ctx.pso_const_u32("mg_nvfp4_gemv_multi_m", 4u);
+            auto p_gemvm = g_ctx.pso_const_u32("mg_nvfp4_gemv_multi_m", 4u, 1);
             auto p_qkvg1 = g_ctx.pso("mg_nvfp4_gemv_qkvg_t1");
-            auto p_qkvgm = g_ctx.pso_const_u32("mg_nvfp4_gemv_qkvg_multi_m", 4u);
+            auto p_qkvgm = g_ctx.pso_const_u32("mg_nvfp4_gemv_qkvg_multi_m", 4u, 1);
             auto p_gu1 = g_ctx.pso("mg_nvfp4_gate_up_swiglu_t1");
-            auto p_gum = g_ctx.pso_const_u32("mg_nvfp4_gate_up_swiglu_multi_m", 4u);
+            auto p_gum = g_ctx.pso_const_u32("mg_nvfp4_gate_up_swiglu_multi_m", 4u, 1);
             auto p_gemm = g_ctx.pso("mg_nvfp4_gemm_mpp");
             auto p_swiglu = g_ctx.pso("mg_swiglu");
             auto p_qk = g_ctx.pso("mg_qk_norm_rope_kv_write");
@@ -11559,7 +11559,7 @@ int main() {
             auto p_attn_b = g_ctx.pso("mg_attn_gated_batch");
             auto p_attn_p = g_ctx.pso("mg_attn_gated_prefill");
             auto p_lm1 = g_ctx.pso("mg_nvfp4_lm_head_softcap_t1");
-            auto p_lmm = g_ctx.pso_const_u32("mg_nvfp4_lm_head_softcap_multi_m", 4u);
+            auto p_lmm = g_ctx.pso_const_u32("mg_nvfp4_lm_head_softcap_multi_m", 4u, 1);
             auto p_argmax = g_ctx.pso("mg_argmax_f32");
             EXPECT_TRUE(p_embed != nil && p_rms != nil && p_post_res != nil && p_post_pre != nil &&
                         p_gemv1 != nil && p_gemvm != nil && p_qkvg1 != nil && p_qkvgm != nil &&
@@ -12190,11 +12190,11 @@ int main() {
                 auto by_gu = g_ctx.buf(M * N * 2u);
                 auto by_lm = g_ctx.buf(M * N * sizeof(float));
 
-                id<MTLComputePipelineState> pm_gemv = (M == 1u) ? p_gemv1_4r : g_ctx.pso_const_u32("mg_nvfp4_gemv_m4_h4", M);
-                id<MTLComputePipelineState> pm_qkvg = (M == 1u) ? p_qkvg1_4r : g_ctx.pso_const_u32("mg_nvfp4_gemv_qkvg_m4_h4", M);
-                id<MTLComputePipelineState> pm_gu   = (M == 1u) ? p_gu1_2r   : g_ctx.pso_const_u32("mg_nvfp4_gate_up_swiglu_m4_h4", M);
+                id<MTLComputePipelineState> pm_gemv = (M == 1u) ? p_gemv1_4r : g_ctx.pso_const_u32("mg_nvfp4_gemv_m4_h4", M, 1);
+                id<MTLComputePipelineState> pm_qkvg = (M == 1u) ? p_qkvg1_4r : g_ctx.pso_const_u32("mg_nvfp4_gemv_qkvg_m4_h4", M, 1);
+                id<MTLComputePipelineState> pm_gu   = (M == 1u) ? p_gu1_2r   : g_ctx.pso_const_u32("mg_nvfp4_gate_up_swiglu_m4_h4", M, 1);
                 id<MTLComputePipelineState> pm_lm   = (M == 1u) ? g_ctx.pso("mg_nvfp4_lm_head_softcap_t1")
-                                                                : g_ctx.pso_const_u32("mg_nvfp4_lm_head_m4_h4", M);
+                                                                : g_ctx.pso_const_u32("mg_nvfp4_lm_head_m4_h4", M, 1);
                 EXPECT_TRUE(pm_gemv != nil && pm_qkvg != nil && pm_gu != nil && pm_lm != nil);
 
                 MgGemvParams gp{M, N, K, 0.25f};
@@ -12381,7 +12381,7 @@ int main() {
             }
 
             {
-                auto pm_gemv4 = g_ctx.pso_const_u32("mg_nvfp4_gemv_m4_h4", 4u);
+                auto pm_gemv4 = g_ctx.pso_const_u32("mg_nvfp4_gemv_m4_h4", 4u, 1);
                 const uint32_t Mo = 4u, No = 8u, Ko = 32u;
                 std::vector<uint16_t> hxo(Mo * Ko, f32_to_bf16(1024.0f));
                 std::vector<uint8_t> wfo(No * (Ko / 2u), 0x77u);
