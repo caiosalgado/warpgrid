@@ -1321,6 +1321,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const int D = cfg.hidden_size;
     const int E = cfg.num_experts;
     const int inter = cfg.moe_intermediate_size;
+    std::vector<uint8_t> scratch;
+    std::vector<uint8_t> shard_buf;
+    bool use_hybrid_3tier = false;
     std::string fitq_path;
     if (qwen4_fitq_detect_dir(model_dir, fitq_path)) {
         if (tp_size > 1) {
@@ -1598,7 +1601,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         fprintf(stderr, "[warpgrid-qwen4] GPU VRAM %.2f GiB <= 16 GiB; auto-enabling --low-mem mode\n", vram_total_gib);
         low_mem = true;
     }
-    const bool use_hybrid_3tier = (!stream_experts) && (!no_hybrid_moe) && (
+    use_hybrid_3tier = (!stream_experts) && (!no_hybrid_moe) && (
         hybrid_moe || vram_budget_gb > 0.0 || ram_budget_gb > 0.0 ||
         (moe_total_gib > vram_free_gib * 0.65));
     tiered_moe_q3 = (use_hybrid_3tier && checkpoint_moe_q3);
@@ -1651,8 +1654,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
     }
 
-    std::vector<uint8_t> scratch;
-    std::vector<uint8_t> shard_buf;
     auto load_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
         return reinterpret_cast<__nv_bfloat16*>(st.load_to_gpu(name, scratch));
     };
