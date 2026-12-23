@@ -87,6 +87,12 @@ struct MetalCtx {
 #else
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         opts.languageVersion = MTLLanguageVersion3_1;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        // Match the precompiled library for kernels guarded by __METAL_VERSION__ >= 400.
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+        }
+#endif
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
