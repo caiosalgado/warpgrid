@@ -1321,9 +1321,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const int D = cfg.hidden_size;
     const int E = cfg.num_experts;
     const int inter = cfg.moe_intermediate_size;
+    bool use_hybrid_3tier = false;
     std::vector<uint8_t> scratch;
     std::vector<uint8_t> shard_buf;
-    bool use_hybrid_3tier = false;
     std::string fitq_path;
     if (qwen4_fitq_detect_dir(model_dir, fitq_path)) {
         if (tp_size > 1) {
