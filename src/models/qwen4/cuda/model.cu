@@ -850,6 +850,23 @@ void Qwen4Model::print_ngram_stats() const {
 
 void Qwen4Model::linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                        const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s) {
+    if (B_fp4.is_fitq_packed) {
+        cuda_fitq::launch_fitq_packed_linear_bf16(
+            A, B_fp4.fitq_streams, B_fp4.fitq_srow, B_fp4.fitq_in_signs, B_fp4.fitq_out_signs,
+            d_fitq_x_rot, d_fitq_y_tilde, C, nullptr,
+            static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+            B_fp4.fitq_code_id, B_fp4.fitq_W, B_fp4.fitq_unit, B_fp4.fitq_centre,
+            B_fp4.fitq_rot_in, B_fp4.fitq_rot_out, s);
+        return;
+    }
+    if (B_fp4.is_fitq_plain8) {
+        cuda_fitq::launch_fitq_plain8_linear_bf16(
+            A, B_fp4.fitq_u8, B_fp4.fitq_srow, B_fp4.fitq_in_signs, B_fp4.fitq_out_signs,
+            d_fitq_x_rot, d_fitq_y_tilde, C, nullptr,
+            static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+            B_fp4.fitq_rot_in, B_fp4.fitq_rot_out, s);
+        return;
+    }
     if (!B_fp4.fp4 && !B_bf16) {
         throw std::runtime_error("Qwen4Model::linear_proj_on_stream: both B_fp4 and B_bf16 weights are null");
     }
@@ -1332,7 +1349,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const char* env_sha = std::getenv("WARPGRID_FITQ_VERIFY_SHA");
         fitq_file.open(fitq_path, env_sha != nullptr && env_sha[0] == '1');
         is_fitq_model = true;
-        use_cuda_graph = false;
+        use_cuda_graph = use_cuda_graph && (cfg.ple_layer_ids.size() <= 1u);
         use_tiered_graphs = false;
         vocab_start_loc = 0;
         vocab_count_loc = cfg.vocab_size;
@@ -6665,7 +6682,7 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
         }
     };
 
-    const bool use_coop_hc = (!dense_nvfp4_prequant && !any_custom_gs_dense && tp_size == 1 && num_sms >= 128 && hc == 4 && D == 2048 && cfg.hc_lowrank == 256);
+    const bool use_coop_hc = (!is_fitq_model && !dense_nvfp4_prequant && !any_custom_gs_dense && tp_size == 1 && num_sms >= 128 && hc == 4 && D == 2048 && cfg.hc_lowrank == 256);
     auto run_hc_coop = [&](const Qwen4HCWeights& w, bool compute_inject,
                            const __nv_bfloat16* sub_in,
                            const __nv_bfloat16* sh_out, const __nv_bfloat16* sh_glogit) {
@@ -6693,7 +6710,9 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
             pending_sub = nullptr;
             pending_sh = nullptr;
             pending_sh_g = nullptr;
-            run_ple_ngram_lookup_single(lw.ple, h_active_tokens.data(), T, slot_id);
+            if (!(is_fitq_model && lw.ple.fitq_mode && use_cuda_graph && cfg.ple_layer_ids.size() <= 1u)) {
+                run_ple_ngram_lookup_single(lw.ple, h_active_tokens.data(), T, slot_id);
+            }
             linear_proj(T, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
             launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, T, hc_D, D, cfg.rms_norm_eps, stream);
             linear_proj(T, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
@@ -6756,14 +6775,25 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
                 lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
             linear_proj(T, D, val_dim, d_lin_out, lw.lin_out_proj, lw.lin_out_fp4, d_sub_out);
         } else {
-            Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
-            Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-            linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
-            proj_aux_t1(kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
-            proj_aux_t1(kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
-            proj_aux_t1(idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
-            Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
-            Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+            const bool attn_aux_fitq =
+                lw.attn_k_fp4.is_fitq_packed || lw.attn_k_fp4.is_fitq_plain8 ||
+                lw.attn_v_fp4.is_fitq_packed || lw.attn_v_fp4.is_fitq_plain8 ||
+                lw.idx_qk_fp4.is_fitq_packed || lw.idx_qk_fp4.is_fitq_plain8;
+            if (attn_aux_fitq) {
+                linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
+                linear_proj(1, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                linear_proj(1, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                linear_proj(1, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
+            } else {
+                Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
+                Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
+                linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
+                proj_aux_t1(kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                proj_aux_t1(kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                proj_aux_t1(idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
+                Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+                Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+            }
 
             Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
             Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
@@ -6960,6 +6990,12 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
         ngram_observe(slot_id, start_pos, h_tokens, 1);
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present && layers[pl].ple.fitq_mode) {
+                run_ple_ngram_lookup_single(layers[pl].ple, h_tokens, 1, slot_id);
+            }
+        }
         if (slot_id >= 0 && slot_id < (int)slot_prefilled_pos.size()) {
             slot_prefilled_pos[slot_id] = start_pos + 1;
         }
@@ -7501,7 +7537,7 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
@@ -7589,7 +7625,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
@@ -8456,7 +8492,7 @@ void Qwen4Model::forward_batch_decode_step(
     for (int b = 0; b < B; ++b) {
         if (h_positions[b] + 1 > cfg.indexer_budget) all_dense_attn = false;
     }
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots &&
                      tp_comm.can_capture_graph(B, cfg.hidden_size));
     if (graph_ok) {
@@ -8877,7 +8913,7 @@ void Qwen4Model::forward_batch_verify_greedy(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {
@@ -9043,7 +9079,7 @@ void Qwen4Model::forward_batch_verify_sampled(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {

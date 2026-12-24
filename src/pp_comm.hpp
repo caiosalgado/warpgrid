@@ -1,5 +1,6 @@
 #pragma once
 #include "sampling.hpp"
+#include "warplink_ws.hpp"
 #include "win32_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -10,11 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #ifndef _WIN32
@@ -39,6 +42,10 @@ constexpr uint32_t kPpActFlagFp16 = 1u << 2;
 constexpr uint32_t kPpActFlagTailSample = 1u << 3;
 constexpr uint32_t kPpActFlagWireQuantInt8 = 1u << 4;
 constexpr uint32_t kPpActFlagWireQuantFp8 = 1u << 5;
+constexpr uint32_t kPpActFlagWantTaps = 1u << 6;
+
+constexpr uint32_t kPpReturnFlagHasTaps = 1u << 0;
+constexpr uint16_t kPpMaxTapLayers = 32u;
 
 constexpr uint32_t kPpFrameCapWireQuantMask = 0x3u;
 constexpr uint32_t kPpFrameCapUdpFec = 1u << 2;
@@ -805,11 +812,77 @@ inline int32_t pp_sample_token(
                         softcap, -1, 0.0f, params.top_k, params.min_p, nullptr);
 }
 
+struct PpTapRequestHeader {
+    uint16_t num_taps = 0;
+    uint16_t reserved = 0;
+};
+static_assert(sizeof(PpTapRequestHeader) == 4, "PpTapRequestHeader must be 4 bytes");
+
+struct PpTapTrailerHeader {
+    uint16_t num_taps = 0;
+    uint16_t reserved = 0;
+    uint32_t num_rows = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(PpTapTrailerHeader) == 16, "PpTapTrailerHeader must be 16 bytes");
+
+struct PpTapBundle {
+    uint32_t num_rows = 0;
+    uint32_t hidden_dim = 0;
+    bool is_fp16 = false;
+    std::vector<uint16_t> layer_ids;
+    std::vector<uint16_t> data;
+
+    bool empty() const { return layer_ids.empty(); }
+
+    void clear() {
+        num_rows = 0u;
+        hidden_dim = 0u;
+        is_fp16 = false;
+        layer_ids.clear();
+        data.clear();
+    }
+
+    void append_layer(uint16_t layer_id, uint32_t rows, uint32_t dim, bool fp16, const uint16_t* layer_data) {
+        if (rows == 0u || dim == 0u || !layer_data || layer_ids.size() >= kPpMaxTapLayers) return;
+        if (layer_ids.empty()) {
+            num_rows = rows;
+            hidden_dim = dim;
+            is_fp16 = fp16;
+        } else if (num_rows != rows || hidden_dim != dim || is_fp16 != fp16) {
+            return;
+        }
+        layer_ids.push_back(layer_id);
+        const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(dim);
+        data.insert(data.end(), layer_data, layer_data + n);
+    }
+
+    void append_bundle(const PpTapBundle& other) {
+        if (other.empty()) return;
+        if (empty()) {
+            *this = other;
+            return;
+        }
+        if (num_rows != other.num_rows || hidden_dim != other.hidden_dim || is_fp16 != other.is_fp16) {
+            return;
+        }
+        const size_t elems_per_tap = static_cast<size_t>(num_rows) * static_cast<size_t>(hidden_dim);
+        for (size_t i = 0; i < other.layer_ids.size(); ++i) {
+            if (layer_ids.size() >= kPpMaxTapLayers) break;
+            layer_ids.push_back(other.layer_ids[i]);
+            const uint16_t* src = other.data.data() + i * elems_per_tap;
+            data.insert(data.end(), src, src + elems_per_tap);
+        }
+    }
+};
+
 struct PpBatchActivationMsg {
     PpBatchActivationHeader hdr{};
     std::vector<int32_t> slot_ids;
     std::vector<int32_t> positions;
     std::vector<PpSamplingParams> sample_params;
+    std::vector<uint16_t> tap_layer_ids;
     std::vector<uint16_t> data;
 };
 
@@ -907,6 +980,7 @@ struct PpConfig {
     bool udp_fec_enabled = false;
     int udp_port_offset = 100;
     uint32_t udp_fec_max_payload_bytes = kPpUdpFecDefaultMaxPayloadBytes;
+    bool ws_enabled = false;
 
     bool enabled() const { return role != PpRole::Disabled; }
 };
@@ -2371,10 +2445,11 @@ public:
     }
 
     void close_all() {
-        auto shutdown_and_close = [](socket_t& fd) {
+        auto shutdown_and_close = [this](socket_t& fd) {
             if (fd != kInvalidSocket) {
                 socket_t s = fd;
                 fd = kInvalidSocket;
+                ws_unregister(s);
 #ifdef _WIN32
                 ::shutdown(s, SD_BOTH);
 #else
@@ -2507,6 +2582,11 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_client_upgrade(fd, cfg_.next_host, cfg_.next_port, boot_tmo)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            ink::win32::close_socket(fd);
+            throw std::runtime_error("PpComm: WebSocket client handshake failed");
+        }
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
@@ -2971,7 +3051,8 @@ public:
 
     bool send_activations(uint64_t req_seq, int32_t slot_id, int32_t pos, int32_t T,
                           uint32_t flags, const uint16_t* data,
-                          const PpSamplingParams* sample_params = nullptr) {
+                          const PpSamplingParams* sample_params = nullptr,
+                          const std::vector<uint16_t>* tap_layer_ids = nullptr) {
         if (downstream_fd_ == kInvalidSocket || T <= 0 || !data) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -2981,7 +3062,15 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        const bool has_taps = (tap_layer_ids != nullptr && !tap_layer_ids->empty());
+        if (has_taps && tap_layer_ids->size() > kPpMaxTapLayers) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
+        const uint64_t tap_bytes = has_taps
+            ? (sizeof(PpTapRequestHeader) + static_cast<uint64_t>(tap_layer_ids->size()) * sizeof(uint16_t))
+            : 0ull;
         const uint64_t num_rows = (uint64_t)T * (uint64_t)local_info_.num_streams;
         const uint64_t elems = num_rows * (uint64_t)local_info_.hidden_dim;
         const uint64_t raw_data_bytes = elems * sizeof(uint16_t);
@@ -2989,7 +3078,8 @@ public:
         std::vector<uint8_t> quant_buf;
         const void* wire_ptr = data;
         uint64_t data_bytes = raw_data_bytes;
-        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8);
+        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8 | kPpActFlagWantTaps);
+        if (has_taps) wire_flags |= kPpActFlagWantTaps;
         if (qmode != PpWireQuantMode::None) {
             const bool is_fp16 = (flags & kPpActFlagFp16) != 0u;
             pp_quantize_rows_u16(data, static_cast<size_t>(num_rows), local_info_.hidden_dim, is_fp16, qmode, quant_buf);
@@ -2997,7 +3087,7 @@ public:
             data_bytes = static_cast<uint64_t>(quant_buf.size());
             wire_flags |= pp_act_flags_for_wire_quant(qmode);
         }
-        if (data_bytes > 0x7FFFFFFFull - sizeof(PpActivationHeader) - sample_bytes) {
+        if (data_bytes > 0x7FFFFFFFull - sizeof(PpActivationHeader) - sample_bytes - tap_bytes) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -3010,11 +3100,16 @@ public:
         ah.num_streams = local_info_.num_streams;
         ah.hidden_dim = local_info_.hidden_dim;
 
+        PpTapRequestHeader tap_hdr{};
+        if (has_taps) {
+            tap_hdr.num_taps = static_cast<uint16_t>(tap_layer_ids->size());
+        }
+
         PpFrameHeader fh{};
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_ACTIVATIONS;
-        fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + sample_bytes + data_bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + sample_bytes + tap_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
         const uint64_t t0_ns = static_cast<uint64_t>(
@@ -3036,6 +3131,13 @@ public:
                     std::memcpy(udp_payload.data() + off, sample_params, sizeof(PpSamplingParams));
                     off += sizeof(PpSamplingParams);
                 }
+                if (has_taps) {
+                    std::memcpy(udp_payload.data() + off, &tap_hdr, sizeof(tap_hdr));
+                    off += sizeof(tap_hdr);
+                    const size_t ids_bytes = tap_layer_ids->size() * sizeof(uint16_t);
+                    std::memcpy(udp_payload.data() + off, tap_layer_ids->data(), ids_bytes);
+                    off += ids_bytes;
+                }
                 if (data_bytes > 0u) {
                     std::memcpy(udp_payload.data() + off, wire_ptr, static_cast<size_t>(data_bytes));
                 }
@@ -3048,9 +3150,12 @@ public:
             }
         }
 
+        const size_t tap_ids_bytes = has_taps ? (tap_layer_ids->size() * sizeof(uint16_t)) : 0u;
         bool primary_ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                           send_exact_timeout(downstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms) &&
                           (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, sizeof(PpSamplingParams), cfg_.timeout_ms)) &&
+                          (!has_taps || (send_exact_timeout(downstream_fd_, &tap_hdr, sizeof(tap_hdr), cfg_.timeout_ms) &&
+                                         send_exact_timeout(downstream_fd_, tap_layer_ids->data(), tap_ids_bytes, cfg_.timeout_ms))) &&
                           send_exact_timeout(downstream_fd_, wire_ptr, (size_t)data_bytes, cfg_.timeout_ms);
         if (primary_ok) {
             last_primary_send_ns_.store(t0_ns, std::memory_order_relaxed);
@@ -3068,6 +3173,8 @@ public:
                 bool hok = send_exact_timeout(hfd, &fh, sizeof(fh), hedge_tmo) &&
                            send_exact_timeout(hfd, &ah, sizeof(ah), hedge_tmo) &&
                            (!tail_sample || send_exact_timeout(hfd, sample_params, sizeof(PpSamplingParams), hedge_tmo)) &&
+                           (!has_taps || (send_exact_timeout(hfd, &tap_hdr, sizeof(tap_hdr), hedge_tmo) &&
+                                          send_exact_timeout(hfd, tap_layer_ids->data(), tap_ids_bytes, hedge_tmo))) &&
                            send_exact_timeout(hfd, wire_ptr, (size_t)data_bytes, hedge_tmo);
                 if (hok) {
                     any_hedge_ok = true;
@@ -3093,31 +3200,56 @@ public:
     }
 
     bool send_token_return(uint64_t req_seq, int32_t slot_id, int32_t token_id, int32_t accepted_len,
-                           const int32_t* extra_tokens = nullptr, int32_t num_tokens = 1) {
+                           const int32_t* extra_tokens = nullptr, int32_t num_tokens = 1,
+                           const PpTapBundle* taps = nullptr) {
         if (upstream_fd_ == kInvalidSocket || num_tokens < 1) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        const size_t extra_bytes = (num_tokens > 1 && extra_tokens) ? ((size_t)num_tokens * sizeof(int32_t)) : 0u;
         PpTokenReturnMsg tr{};
         tr.req_seq = req_seq;
         tr.slot_id = slot_id;
         tr.token_id = token_id;
         tr.accepted_len = accepted_len;
-        tr.num_tokens = num_tokens;
-        const size_t extra_bytes = (num_tokens > 1 && extra_tokens) ? ((size_t)num_tokens * sizeof(int32_t)) : 0u;
+        tr.num_tokens = (extra_bytes > 0u) ? num_tokens : 1;
+
+        std::vector<uint8_t> tap_wire;
+        uint64_t tap_raw_bytes = 0ull;
+        const bool has_taps = (taps != nullptr && !taps->empty());
+        if (has_taps) {
+            const PpWireQuantMode qmode = upstream_wire_quant_.load(std::memory_order_acquire);
+            if (!encode_tap_trailer(*taps, qmode, tap_wire, tap_raw_bytes)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        const uint64_t total_bytes = static_cast<uint64_t>(sizeof(tr) + extra_bytes + tap_wire.size());
+        if (total_bytes > kPpMaxPayloadBytes) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         PpFrameHeader fh{};
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_TOKEN_RETURN;
-        fh.payload_bytes = (uint32_t)(sizeof(tr) + extra_bytes);
+        fh.payload_bytes = static_cast<uint32_t>(total_bytes);
+        fh.reserved = has_taps ? kPpReturnFlagHasTaps : 0u;
         bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(upstream_fd_, &tr, sizeof(tr), cfg_.timeout_ms) &&
-                  (extra_bytes == 0 || send_exact_timeout(upstream_fd_, extra_tokens, extra_bytes, cfg_.timeout_ms));
+                  (extra_bytes == 0 || send_exact_timeout(upstream_fd_, extra_tokens, extra_bytes, cfg_.timeout_ms)) &&
+                  (tap_wire.empty() || send_exact_timeout(upstream_fd_, tap_wire.data(), tap_wire.size(), cfg_.timeout_ms));
+        if (ok && has_taps) {
+            telemetry_.wire_bytes_raw.fetch_add(tap_raw_bytes, std::memory_order_relaxed);
+            telemetry_.wire_bytes_sent.fetch_add(static_cast<uint64_t>(tap_wire.size()), std::memory_order_relaxed);
+        }
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
 
-    bool recv_token_return(PpTokenReturnMsg& out_msg, std::vector<int32_t>* out_extra_tokens = nullptr) {
+    bool recv_token_return(PpTokenReturnMsg& out_msg, std::vector<int32_t>* out_extra_tokens = nullptr,
+                           PpTapBundle* out_taps = nullptr) {
+        if (out_taps) out_taps->clear();
         if (downstream_fd_ == kInvalidSocket) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -3140,9 +3272,24 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
-        const size_t extra_bytes = fh.payload_bytes - sizeof(PpTokenReturnMsg);
-        if (extra_bytes > 0) {
-            if (extra_bytes % sizeof(int32_t) != 0) {
+        const bool has_taps = (fh.reserved & kPpReturnFlagHasTaps) != 0u;
+        const size_t rem_bytes = fh.payload_bytes - sizeof(PpTokenReturnMsg);
+        size_t extra_bytes = 0u;
+        size_t trailer_bytes = 0u;
+        if (has_taps) {
+            if (out_msg.num_tokens > 1) {
+                extra_bytes = static_cast<size_t>(out_msg.num_tokens) * sizeof(int32_t);
+            }
+            if (rem_bytes < extra_bytes) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            trailer_bytes = rem_bytes - extra_bytes;
+        } else {
+            extra_bytes = rem_bytes;
+        }
+        if (extra_bytes > 0u) {
+            if (extra_bytes % sizeof(int32_t) != 0u) {
                 telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
@@ -3155,18 +3302,32 @@ public:
         } else if (out_extra_tokens) {
             out_extra_tokens->clear();
         }
+        if (has_taps && !recv_and_decode_tap_trailer(downstream_fd_, trailer_bytes, cfg_.timeout_ms, out_taps)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         record_roundtrip_if_armed();
         return true;
     }
 
     bool send_logits_return(uint64_t req_seq, int32_t slot_id, int32_t num_rows, uint32_t vocab_size,
-                            const float* logits) {
+                            const float* logits, const PpTapBundle* taps = nullptr) {
         if (upstream_fd_ == kInvalidSocket || num_rows <= 0 || vocab_size == 0 || !logits) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        std::vector<uint8_t> tap_wire;
+        uint64_t tap_raw_bytes = 0ull;
+        const bool has_taps = (taps != nullptr && !taps->empty());
+        if (has_taps) {
+            const PpWireQuantMode qmode = upstream_wire_quant_.load(std::memory_order_acquire);
+            if (!encode_tap_trailer(*taps, qmode, tap_wire, tap_raw_bytes)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
         const uint64_t bytes = (uint64_t)num_rows * (uint64_t)vocab_size * sizeof(float);
-        if (bytes > 0x7FFFFFFFull - sizeof(PpLogitsReturnHeader)) {
+        if (bytes > 0x7FFFFFFFull - sizeof(PpLogitsReturnHeader) - static_cast<uint64_t>(tap_wire.size())) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -3179,15 +3340,23 @@ public:
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_LOGITS_RETURN;
-        fh.payload_bytes = (uint32_t)(sizeof(lh) + bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(lh) + bytes + tap_wire.size());
+        fh.reserved = has_taps ? kPpReturnFlagHasTaps : 0u;
         bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(upstream_fd_, &lh, sizeof(lh), cfg_.timeout_ms) &&
-                  send_exact_timeout(upstream_fd_, logits, (size_t)bytes, cfg_.timeout_ms);
+                  send_exact_timeout(upstream_fd_, logits, (size_t)bytes, cfg_.timeout_ms) &&
+                  (tap_wire.empty() || send_exact_timeout(upstream_fd_, tap_wire.data(), tap_wire.size(), cfg_.timeout_ms));
+        if (ok && has_taps) {
+            telemetry_.wire_bytes_raw.fetch_add(tap_raw_bytes, std::memory_order_relaxed);
+            telemetry_.wire_bytes_sent.fetch_add(static_cast<uint64_t>(tap_wire.size()), std::memory_order_relaxed);
+        }
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
 
-    bool recv_logits_return(PpLogitsReturnHeader& out_hdr, std::vector<float>& out_logits) {
+    bool recv_logits_return(PpLogitsReturnHeader& out_hdr, std::vector<float>& out_logits,
+                            PpTapBundle* out_taps = nullptr) {
+        if (out_taps) out_taps->clear();
         if (downstream_fd_ == kInvalidSocket) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -3212,7 +3381,9 @@ public:
         }
         const uint64_t expected_bytes = (uint64_t)std::max(0, out_hdr.num_rows) *
                                         (uint64_t)out_hdr.vocab_size * sizeof(float);
-        if (fh.payload_bytes - sizeof(PpLogitsReturnHeader) != expected_bytes) {
+        const bool has_taps = (fh.reserved & kPpReturnFlagHasTaps) != 0u;
+        const uint64_t rem_bytes = fh.payload_bytes - sizeof(PpLogitsReturnHeader);
+        if (has_taps ? (rem_bytes < expected_bytes) : (rem_bytes != expected_bytes)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -3222,13 +3393,19 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        if (has_taps && !recv_and_decode_tap_trailer(
+                            downstream_fd_, static_cast<size_t>(rem_bytes - expected_bytes), cfg_.timeout_ms, out_taps)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         record_roundtrip_if_armed();
         return true;
     }
 
     bool send_batch_activations(uint64_t req_seq, int32_t batch_size, const int32_t* slot_ids,
                                 const int32_t* positions, uint32_t flags, const uint16_t* data,
-                                const PpSamplingParams* sample_params = nullptr) {
+                                const PpSamplingParams* sample_params = nullptr,
+                                const std::vector<uint16_t>* tap_layer_ids = nullptr) {
         if (downstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize ||
             !slot_ids || !positions || !data ||
             local_info_.num_streams == 0u || local_info_.hidden_dim == 0u) {
@@ -3240,9 +3417,18 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        const bool has_taps = (tap_layer_ids != nullptr && !tap_layer_ids->empty());
+        if (has_taps && tap_layer_ids->size() > kPpMaxTapLayers) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         const uint64_t meta_bytes = (uint64_t)batch_size * 2ull * sizeof(int32_t);
         const uint64_t sample_bytes = tail_sample ? ((uint64_t)batch_size * sizeof(PpSamplingParams)) : 0ull;
-        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
+        const uint64_t tap_bytes = has_taps
+            ? (sizeof(PpTapRequestHeader) + static_cast<uint64_t>(tap_layer_ids->size()) * sizeof(uint16_t))
+            : 0ull;
+        const uint64_t max_act_bytes =
+            kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes - tap_bytes;
         const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
         const uint64_t b_streams = (uint64_t)batch_size * (uint64_t)local_info_.num_streams;
         if (b_streams == 0u || (uint64_t)local_info_.hidden_dim > max_act_elems / b_streams) {
@@ -3254,7 +3440,8 @@ public:
         std::vector<uint8_t> quant_buf;
         const void* wire_ptr = data;
         uint64_t data_bytes = raw_data_bytes;
-        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8);
+        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8 | kPpActFlagWantTaps);
+        if (has_taps) wire_flags |= kPpActFlagWantTaps;
         if (qmode != PpWireQuantMode::None) {
             const bool is_fp16 = (flags & kPpActFlagFp16) != 0u;
             pp_quantize_rows_u16(data, static_cast<size_t>(b_streams), local_info_.hidden_dim, is_fp16, qmode, quant_buf);
@@ -3274,16 +3461,23 @@ public:
         bh.num_streams = local_info_.num_streams;
         bh.hidden_dim = local_info_.hidden_dim;
 
+        PpTapRequestHeader tap_hdr{};
+        if (has_taps) {
+            tap_hdr.num_taps = static_cast<uint16_t>(tap_layer_ids->size());
+        }
+
         PpFrameHeader fh{};
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_ACTIVATIONS;
-        fh.payload_bytes = (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + sample_bytes + data_bytes);
+        fh.payload_bytes =
+            (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + sample_bytes + tap_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
         const uint64_t t0_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
         const size_t idx_bytes = (size_t)batch_size * sizeof(int32_t);
+        const size_t tap_ids_bytes = has_taps ? (tap_layer_ids->size() * sizeof(uint16_t)) : 0u;
 
         const bool use_fast_paths = !pending_control_barrier_.exchange(false, std::memory_order_acq_rel);
         if (use_fast_paths && !cfg_.hedge_peers.empty() && hedge_downstream_fds_.empty()) {
@@ -3304,6 +3498,12 @@ public:
                     std::memcpy(udp_payload.data() + off, sample_params, static_cast<size_t>(sample_bytes));
                     off += static_cast<size_t>(sample_bytes);
                 }
+                if (has_taps) {
+                    std::memcpy(udp_payload.data() + off, &tap_hdr, sizeof(tap_hdr));
+                    off += sizeof(tap_hdr);
+                    std::memcpy(udp_payload.data() + off, tap_layer_ids->data(), tap_ids_bytes);
+                    off += tap_ids_bytes;
+                }
                 if (data_bytes > 0u) {
                     std::memcpy(udp_payload.data() + off, wire_ptr, static_cast<size_t>(data_bytes));
                 }
@@ -3321,6 +3521,8 @@ public:
                           send_exact_timeout(downstream_fd_, slot_ids, idx_bytes, cfg_.timeout_ms) &&
                           send_exact_timeout(downstream_fd_, positions, idx_bytes, cfg_.timeout_ms) &&
                           (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, (size_t)sample_bytes, cfg_.timeout_ms)) &&
+                          (!has_taps || (send_exact_timeout(downstream_fd_, &tap_hdr, sizeof(tap_hdr), cfg_.timeout_ms) &&
+                                         send_exact_timeout(downstream_fd_, tap_layer_ids->data(), tap_ids_bytes, cfg_.timeout_ms))) &&
                           send_exact_timeout(downstream_fd_, wire_ptr, (size_t)data_bytes, cfg_.timeout_ms);
         if (primary_ok) {
             last_primary_send_ns_.store(t0_ns, std::memory_order_relaxed);
@@ -3340,6 +3542,8 @@ public:
                            send_exact_timeout(hfd, slot_ids, idx_bytes, hedge_tmo) &&
                            send_exact_timeout(hfd, positions, idx_bytes, hedge_tmo) &&
                            (!tail_sample || send_exact_timeout(hfd, sample_params, (size_t)sample_bytes, hedge_tmo)) &&
+                           (!has_taps || (send_exact_timeout(hfd, &tap_hdr, sizeof(tap_hdr), hedge_tmo) &&
+                                          send_exact_timeout(hfd, tap_layer_ids->data(), tap_ids_bytes, hedge_tmo))) &&
                            send_exact_timeout(hfd, wire_ptr, (size_t)data_bytes, hedge_tmo);
                 if (hok) {
                     any_hedge_ok = true;
@@ -3363,12 +3567,27 @@ public:
         return true;
     }
 
-    bool send_batch_token_return(uint64_t req_seq, int32_t batch_size, const int32_t* token_ids) {
+    bool send_batch_token_return(uint64_t req_seq, int32_t batch_size, const int32_t* token_ids,
+                                 const PpTapBundle* taps = nullptr) {
         if (upstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize || !token_ids) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        std::vector<uint8_t> tap_wire;
+        uint64_t tap_raw_bytes = 0ull;
+        const bool has_taps = (taps != nullptr && !taps->empty());
+        if (has_taps) {
+            const PpWireQuantMode qmode = upstream_wire_quant_.load(std::memory_order_acquire);
+            if (!encode_tap_trailer(*taps, qmode, tap_wire, tap_raw_bytes)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
         const uint64_t tok_bytes = (uint64_t)batch_size * sizeof(int32_t);
+        if (tok_bytes > kPpMaxPayloadBytes - sizeof(PpBatchTokenReturnHeader) - static_cast<uint64_t>(tap_wire.size())) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         PpBatchTokenReturnHeader th{};
         th.req_seq = req_seq;
         th.batch_size = batch_size;
@@ -3376,15 +3595,23 @@ public:
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_TOKEN_RETURN;
-        fh.payload_bytes = (uint32_t)(sizeof(th) + tok_bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(th) + tok_bytes + tap_wire.size());
+        fh.reserved = has_taps ? kPpReturnFlagHasTaps : 0u;
         bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(upstream_fd_, &th, sizeof(th), cfg_.timeout_ms) &&
-                  send_exact_timeout(upstream_fd_, token_ids, (size_t)tok_bytes, cfg_.timeout_ms);
+                  send_exact_timeout(upstream_fd_, token_ids, (size_t)tok_bytes, cfg_.timeout_ms) &&
+                  (tap_wire.empty() || send_exact_timeout(upstream_fd_, tap_wire.data(), tap_wire.size(), cfg_.timeout_ms));
+        if (ok && has_taps) {
+            telemetry_.wire_bytes_raw.fetch_add(tap_raw_bytes, std::memory_order_relaxed);
+            telemetry_.wire_bytes_sent.fetch_add(static_cast<uint64_t>(tap_wire.size()), std::memory_order_relaxed);
+        }
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
 
-    bool recv_batch_token_return(PpBatchTokenReturnHeader& out_hdr, std::vector<int32_t>& out_tokens) {
+    bool recv_batch_token_return(PpBatchTokenReturnHeader& out_hdr, std::vector<int32_t>& out_tokens,
+                                 PpTapBundle* out_taps = nullptr) {
+        if (out_taps) out_taps->clear();
         if (downstream_fd_ == kInvalidSocket) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -3412,7 +3639,9 @@ public:
             return false;
         }
         const uint64_t expected_bytes = (uint64_t)out_hdr.batch_size * sizeof(int32_t);
-        if (fh.payload_bytes - sizeof(PpBatchTokenReturnHeader) != expected_bytes) {
+        const bool has_taps = (fh.reserved & kPpReturnFlagHasTaps) != 0u;
+        const uint64_t rem_bytes = fh.payload_bytes - sizeof(PpBatchTokenReturnHeader);
+        if (has_taps ? (rem_bytes < expected_bytes) : (rem_bytes != expected_bytes)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -3421,16 +3650,32 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        if (has_taps && !recv_and_decode_tap_trailer(
+                            downstream_fd_, static_cast<size_t>(rem_bytes - expected_bytes), cfg_.timeout_ms, out_taps)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         return true;
     }
 
-    bool send_batch_logits_return(uint64_t req_seq, int32_t batch_size, uint32_t vocab_size, const float* logits) {
+    bool send_batch_logits_return(uint64_t req_seq, int32_t batch_size, uint32_t vocab_size, const float* logits,
+                                  const PpTapBundle* taps = nullptr) {
         if (upstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize ||
             vocab_size == 0u || vocab_size > kPpMaxVocabSize || !logits) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
-        const uint64_t max_bytes = kPpMaxPayloadBytes - sizeof(PpBatchLogitsReturnHeader);
+        std::vector<uint8_t> tap_wire;
+        uint64_t tap_raw_bytes = 0ull;
+        const bool has_taps = (taps != nullptr && !taps->empty());
+        if (has_taps) {
+            const PpWireQuantMode qmode = upstream_wire_quant_.load(std::memory_order_acquire);
+            if (!encode_tap_trailer(*taps, qmode, tap_wire, tap_raw_bytes)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        const uint64_t max_bytes = kPpMaxPayloadBytes - sizeof(PpBatchLogitsReturnHeader) - static_cast<uint64_t>(tap_wire.size());
         if ((uint64_t)vocab_size > (max_bytes / sizeof(float)) / (uint64_t)batch_size) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -3444,15 +3689,23 @@ public:
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_LOGITS_RETURN;
-        fh.payload_bytes = (uint32_t)(sizeof(lh) + bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(lh) + bytes + tap_wire.size());
+        fh.reserved = has_taps ? kPpReturnFlagHasTaps : 0u;
         bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(upstream_fd_, &lh, sizeof(lh), cfg_.timeout_ms) &&
-                  send_exact_timeout(upstream_fd_, logits, (size_t)bytes, cfg_.timeout_ms);
+                  send_exact_timeout(upstream_fd_, logits, (size_t)bytes, cfg_.timeout_ms) &&
+                  (tap_wire.empty() || send_exact_timeout(upstream_fd_, tap_wire.data(), tap_wire.size(), cfg_.timeout_ms));
+        if (ok && has_taps) {
+            telemetry_.wire_bytes_raw.fetch_add(tap_raw_bytes, std::memory_order_relaxed);
+            telemetry_.wire_bytes_sent.fetch_add(static_cast<uint64_t>(tap_wire.size()), std::memory_order_relaxed);
+        }
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
 
-    bool recv_batch_logits_return(PpBatchLogitsReturnHeader& out_hdr, std::vector<float>& out_logits) {
+    bool recv_batch_logits_return(PpBatchLogitsReturnHeader& out_hdr, std::vector<float>& out_logits,
+                                  PpTapBundle* out_taps = nullptr) {
+        if (out_taps) out_taps->clear();
         if (downstream_fd_ == kInvalidSocket) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -3486,12 +3739,19 @@ public:
             return false;
         }
         const uint64_t expected_bytes = (uint64_t)out_hdr.batch_size * (uint64_t)out_hdr.vocab_size * sizeof(float);
-        if (fh.payload_bytes - sizeof(PpBatchLogitsReturnHeader) != expected_bytes) {
+        const bool has_taps = (fh.reserved & kPpReturnFlagHasTaps) != 0u;
+        const uint64_t rem_bytes = fh.payload_bytes - sizeof(PpBatchLogitsReturnHeader);
+        if (has_taps ? (rem_bytes < expected_bytes) : (rem_bytes != expected_bytes)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         out_logits.resize((size_t)out_hdr.batch_size * (size_t)out_hdr.vocab_size);
         if (!recv_exact_timeout(downstream_fd_, out_logits.data(), (size_t)expected_bytes, cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (has_taps && !recv_and_decode_tap_trailer(
+                            downstream_fd_, static_cast<size_t>(rem_bytes - expected_bytes), cfg_.timeout_ms, out_taps)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -3629,7 +3889,9 @@ public:
         PpBatchActivationMsg* out_batch_act = nullptr,
         int wait_timeout_ms = -1,
         PpSamplingParams* out_sample_params = nullptr,
-        std::vector<PpAssignLayersHeader>* out_assign_chain = nullptr) {
+        std::vector<PpAssignLayersHeader>* out_assign_chain = nullptr,
+        std::vector<uint16_t>* out_tap_layer_ids = nullptr) {
+        if (out_tap_layer_ids) out_tap_layer_ids->clear();
         if (upstream_fd_ == kInvalidSocket) return false;
         const bool has_deadline = (wait_timeout_ms > 0);
         const auto deadline = std::chrono::steady_clock::now() +
@@ -3669,7 +3931,8 @@ public:
                     PpActivationHeader ah{};
                     PpSamplingParams sp{};
                     std::vector<uint16_t> buf;
-                    if (!decode_activation_payload(uframe.payload.data(), uframe.payload.size(), ah, sp, buf)) {
+                    std::vector<uint16_t> tap_ids;
+                    if (!decode_activation_payload(uframe.payload.data(), uframe.payload.size(), ah, sp, buf, tap_ids)) {
                         telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                         continue;
                     }
@@ -3681,6 +3944,7 @@ public:
                     if (out_act_hdr) *out_act_hdr = ah;
                     if (out_act_data) *out_act_data = std::move(buf);
                     if (out_sample_params) *out_sample_params = sp;
+                    if (out_tap_layer_ids) *out_tap_layer_ids = std::move(tap_ids);
                     telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
                     return true;
                 }
@@ -3740,7 +4004,8 @@ public:
                 PpActivationHeader ah{};
                 PpSamplingParams sp{};
                 std::vector<uint16_t> buf;
-                if (!decode_activation_payload(raw.data(), raw.size(), ah, sp, buf)) {
+                std::vector<uint16_t> tap_ids;
+                if (!decode_activation_payload(raw.data(), raw.size(), ah, sp, buf, tap_ids)) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
@@ -3754,6 +4019,7 @@ public:
                 if (out_act_hdr) *out_act_hdr = ah;
                 if (out_act_data) *out_act_data = std::move(buf);
                 if (out_sample_params) *out_sample_params = sp;
+                if (out_tap_layer_ids) *out_tap_layer_ids = std::move(tap_ids);
                 telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
@@ -3941,6 +4207,12 @@ private:
                 return false;
             }
             set_socket_opts(fd);
+            if (cfg_.ws_enabled && !ws_server_upgrade(fd, effective_boot_timeout_ms())) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                ink::win32::close_socket(fd);
+                err_out = "PpComm: WebSocket server handshake failed";
+                return false;
+            }
             upstream_fd_ = fd;
             break;
         }
@@ -4107,6 +4379,11 @@ private:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_client_upgrade(fd, host, port, cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            ink::win32::close_socket(fd);
+            return false;
+        }
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
@@ -4261,14 +4538,186 @@ private:
     sockaddr_in udp_peer_addr_{};
     PpUdpFecReassembler udp_reassembler_{16u};
     PpSeqDedupRing act_dedup_{1024u};
+    mutable std::mutex ws_states_mu_;
+    std::unordered_map<socket_t, std::shared_ptr<ink::ws::WsConnState>> ws_states_;
+
+    void ws_register(socket_t fd, bool is_client) {
+        auto st = std::make_shared<ink::ws::WsConnState>();
+        st->is_client = is_client;
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        ws_states_[fd] = std::move(st);
+    }
+
+    void ws_unregister(socket_t fd) {
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        ws_states_.erase(fd);
+    }
+
+    std::shared_ptr<ink::ws::WsConnState> ws_get(socket_t fd) const {
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        auto it = ws_states_.find(fd);
+        return (it != ws_states_.end()) ? it->second : nullptr;
+    }
+
+    bool ws_has_buffered_data(socket_t fd) const {
+        if (!cfg_.ws_enabled || fd == kInvalidSocket) return false;
+        auto st = ws_get(fd);
+        return st && st->buffered_bytes() > 0u;
+    }
+
+    bool ws_client_upgrade(socket_t fd, const std::string& host, int port, int timeout_ms) {
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, buf, n, rem);
+        };
+        auto recv_fn = [&](void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, buf, n, rem);
+        };
+        if (!ink::ws::client_handshake(send_fn, recv_fn, host, port, "/warplink/pp")) {
+            return false;
+        }
+        ws_register(fd, true);
+        return true;
+    }
+
+    bool ws_server_upgrade(socket_t fd, int timeout_ms) {
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, buf, n, rem);
+        };
+        auto recv_fn = [&](void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, buf, n, rem);
+        };
+        if (!ink::ws::server_handshake(send_fn, recv_fn)) {
+            return false;
+        }
+        ws_register(fd, false);
+        return true;
+    }
+
+    ink::ws::PumpResult ws_pump_one_frame(socket_t fd, int timeout_ms) {
+        auto st = ws_get(fd);
+        if (!st) return ink::ws::PumpResult::Closed;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        auto recv_fn = [&](void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::pump_one_frame(send_fn, recv_fn, *st);
+    }
+
+    bool ws_primary_has_pending_control_frame(bool& closed_out) {
+        closed_out = false;
+        if (upstream_fd_ == kInvalidSocket) return false;
+        auto st = ws_get(upstream_fd_);
+        if (!st) return false;
+        while (st->buffered_bytes() < sizeof(PpFrameHeader) && wait_fd(upstream_fd_, false, 0)) {
+            const auto pr = ws_pump_one_frame(upstream_fd_, cfg_.timeout_ms);
+            if (pr == ink::ws::PumpResult::Closed) {
+                closed_out = true;
+                return false;
+            }
+        }
+        if (st->buffered_bytes() < sizeof(PpFrameHeader)) return false;
+        PpFrameHeader peek_fh{};
+        std::memcpy(&peek_fh, st->buffered_data(), sizeof(peek_fh));
+        if (peek_fh.magic != kPpMagic || peek_fh.version != kPpProtocolVersion) return false;
+        return peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_ACTIVATIONS) &&
+               peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_BATCH_ACTIVATIONS);
+    }
 
     bool dedup_active() const {
         return !hedge_upstream_fds_.empty() || udp_rx_fd_ != kInvalidSocket;
     }
 
+    static bool encode_tap_trailer(
+        const PpTapBundle& taps, PpWireQuantMode qmode,
+        std::vector<uint8_t>& out_buf, uint64_t& out_raw_bytes) {
+        out_buf.clear();
+        out_raw_bytes = 0ull;
+        if (taps.empty() || taps.layer_ids.size() > kPpMaxTapLayers ||
+            taps.num_rows == 0u || taps.hidden_dim == 0u) {
+            return false;
+        }
+        const uint64_t total_rows = static_cast<uint64_t>(taps.layer_ids.size()) * static_cast<uint64_t>(taps.num_rows);
+        const uint64_t total_elems = total_rows * static_cast<uint64_t>(taps.hidden_dim);
+        if (taps.data.size() != static_cast<size_t>(total_elems)) return false;
+        out_raw_bytes = total_elems * sizeof(uint16_t);
+        std::vector<uint8_t> quant_data;
+        pp_quantize_rows_u16(taps.data.data(), static_cast<size_t>(total_rows), taps.hidden_dim,
+                             taps.is_fp16, qmode, quant_data);
+        PpTapTrailerHeader th{};
+        th.num_taps = static_cast<uint16_t>(taps.layer_ids.size());
+        th.num_rows = taps.num_rows;
+        th.hidden_dim = taps.hidden_dim;
+        th.flags = (taps.is_fp16 ? kPpActFlagFp16 : 0u) | pp_act_flags_for_wire_quant(qmode);
+        const size_t ids_bytes = taps.layer_ids.size() * sizeof(uint16_t);
+        const uint64_t total_wire = sizeof(th) + static_cast<uint64_t>(ids_bytes) + static_cast<uint64_t>(quant_data.size());
+        if (total_wire > kPpMaxPayloadBytes) return false;
+        out_buf.resize(static_cast<size_t>(total_wire));
+        size_t off = 0u;
+        std::memcpy(out_buf.data() + off, &th, sizeof(th));
+        off += sizeof(th);
+        std::memcpy(out_buf.data() + off, taps.layer_ids.data(), ids_bytes);
+        off += ids_bytes;
+        if (!quant_data.empty()) {
+            std::memcpy(out_buf.data() + off, quant_data.data(), quant_data.size());
+        }
+        return true;
+    }
+
+    bool recv_and_decode_tap_trailer(socket_t fd, size_t trailer_bytes, int timeout_ms, PpTapBundle* out_taps) {
+        if (trailer_bytes < sizeof(PpTapTrailerHeader) || trailer_bytes > kPpMaxPayloadBytes) return false;
+        std::vector<uint8_t> raw(trailer_bytes);
+        if (!recv_exact_timeout(fd, raw.data(), trailer_bytes, timeout_ms)) return false;
+        PpTapTrailerHeader th{};
+        std::memcpy(&th, raw.data(), sizeof(th));
+        if (th.num_taps == 0u || th.num_taps > kPpMaxTapLayers ||
+            th.num_rows == 0u || th.hidden_dim == 0u) {
+            return false;
+        }
+        const size_t ids_bytes = static_cast<size_t>(th.num_taps) * sizeof(uint16_t);
+        if (trailer_bytes < sizeof(th) + ids_bytes) return false;
+        const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(th.flags);
+        const uint64_t total_rows = static_cast<uint64_t>(th.num_taps) * static_cast<uint64_t>(th.num_rows);
+        const uint64_t row_bytes = static_cast<uint64_t>(pp_wire_quant_row_bytes(th.hidden_dim, qmode));
+        if (row_bytes == 0u || total_rows > kPpMaxPayloadBytes / row_bytes) return false;
+        const uint64_t expected_data = total_rows * row_bytes;
+        if (trailer_bytes - sizeof(th) - ids_bytes != expected_data) return false;
+        if (!out_taps) return true;
+        out_taps->num_rows = th.num_rows;
+        out_taps->hidden_dim = th.hidden_dim;
+        out_taps->is_fp16 = (th.flags & kPpActFlagFp16) != 0u;
+        out_taps->layer_ids.resize(th.num_taps);
+        std::memcpy(out_taps->layer_ids.data(), raw.data() + sizeof(th), ids_bytes);
+        out_taps->data.resize(static_cast<size_t>(total_rows * static_cast<uint64_t>(th.hidden_dim)));
+        return pp_dequantize_rows_u16(
+            raw.data() + sizeof(th) + ids_bytes, static_cast<size_t>(expected_data),
+            static_cast<size_t>(total_rows), th.hidden_dim, out_taps->is_fp16, qmode, out_taps->data.data());
+    }
+
     static bool decode_activation_payload(
         const uint8_t* raw, size_t raw_len,
-        PpActivationHeader& ah, PpSamplingParams& sp, std::vector<uint16_t>& buf) {
+        PpActivationHeader& ah, PpSamplingParams& sp, std::vector<uint16_t>& buf,
+        std::vector<uint16_t>& out_tap_layer_ids) {
+        out_tap_layer_ids.clear();
         if (!raw || raw_len < sizeof(PpActivationHeader)) return false;
         std::memcpy(&ah, raw, sizeof(ah));
         const bool tail_sample = (ah.flags & kPpActFlagTailSample) != 0u;
@@ -4279,6 +4728,18 @@ private:
         if (tail_sample) {
             std::memcpy(&sp, raw + off, sizeof(sp));
             off += sizeof(sp);
+        }
+        if ((ah.flags & kPpActFlagWantTaps) != 0u) {
+            if (raw_len - off < sizeof(PpTapRequestHeader)) return false;
+            PpTapRequestHeader th{};
+            std::memcpy(&th, raw + off, sizeof(th));
+            off += sizeof(th);
+            if (th.num_taps == 0u || th.num_taps > kPpMaxTapLayers) return false;
+            const size_t ids_bytes = static_cast<size_t>(th.num_taps) * sizeof(uint16_t);
+            if (raw_len - off < ids_bytes) return false;
+            out_tap_layer_ids.resize(th.num_taps);
+            std::memcpy(out_tap_layer_ids.data(), raw + off, ids_bytes);
+            off += ids_bytes;
         }
         const uint64_t num_rows = (uint64_t)std::max(0, ah.T) * (uint64_t)ah.num_streams;
         const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(ah.flags);
@@ -4297,6 +4758,7 @@ private:
 
     static bool decode_batch_activation_payload(
         const uint8_t* raw, size_t raw_len, PpBatchActivationMsg& out_msg) {
+        out_msg.tap_layer_ids.clear();
         if (!raw || raw_len < sizeof(PpBatchActivationHeader)) return false;
         PpBatchActivationHeader bh{};
         std::memcpy(&bh, raw, sizeof(bh));
@@ -4309,14 +4771,6 @@ private:
         const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
         const uint64_t sample_bytes = tail_sample ? ((uint64_t)bh.batch_size * sizeof(PpSamplingParams)) : 0ull;
         if (raw_len - sizeof(PpBatchActivationHeader) < meta_bytes + sample_bytes) return false;
-        const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(bh.flags);
-        const uint64_t row_bytes = static_cast<uint64_t>(pp_wire_quant_row_bytes(bh.hidden_dim, qmode));
-        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
-        const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
-        if (row_bytes == 0u || b_streams > max_act_bytes / row_bytes) return false;
-        const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
-        const uint64_t act_bytes = b_streams * row_bytes;
-        if (raw_len - sizeof(PpBatchActivationHeader) != meta_bytes + sample_bytes + act_bytes) return false;
         size_t off = sizeof(PpBatchActivationHeader);
         const size_t idx_bytes = (size_t)bh.batch_size * sizeof(int32_t);
         out_msg.hdr = bh;
@@ -4333,6 +4787,26 @@ private:
         } else {
             out_msg.sample_params.clear();
         }
+        if ((bh.flags & kPpActFlagWantTaps) != 0u) {
+            if (raw_len - off < sizeof(PpTapRequestHeader)) return false;
+            PpTapRequestHeader th{};
+            std::memcpy(&th, raw + off, sizeof(th));
+            off += sizeof(th);
+            if (th.num_taps == 0u || th.num_taps > kPpMaxTapLayers) return false;
+            const size_t ids_bytes = static_cast<size_t>(th.num_taps) * sizeof(uint16_t);
+            if (raw_len - off < ids_bytes) return false;
+            out_msg.tap_layer_ids.resize(th.num_taps);
+            std::memcpy(out_msg.tap_layer_ids.data(), raw + off, ids_bytes);
+            off += ids_bytes;
+        }
+        const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(bh.flags);
+        const uint64_t row_bytes = static_cast<uint64_t>(pp_wire_quant_row_bytes(bh.hidden_dim, qmode));
+        const uint64_t max_act_bytes = kPpMaxPayloadBytes - static_cast<uint64_t>(off);
+        const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
+        if (row_bytes == 0u || b_streams > max_act_bytes / row_bytes) return false;
+        const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
+        const uint64_t act_bytes = b_streams * row_bytes;
+        if (raw_len - off != act_bytes) return false;
         out_msg.data.resize(static_cast<size_t>(act_elems));
         if (qmode == PpWireQuantMode::None) {
             std::memcpy(out_msg.data.data(), raw + off, static_cast<size_t>(act_bytes));
@@ -4460,6 +4934,7 @@ private:
     bool promote_hedge_upstream_on_primary_eof() {
         if (hedge_upstream_fds_.empty()) return false;
         if (upstream_fd_ != kInvalidSocket) {
+            ws_unregister(upstream_fd_);
             ink::win32::close_socket(upstream_fd_);
         }
         upstream_fd_ = hedge_upstream_fds_.front();
@@ -4474,7 +4949,10 @@ private:
 
     void connect_hedge_peers_best_effort(uint32_t local_cap, int connect_tmo_ms) {
         for (auto& hfd : hedge_downstream_fds_) {
-            if (hfd != kInvalidSocket) ink::win32::close_socket(hfd);
+            if (hfd != kInvalidSocket) {
+                ws_unregister(hfd);
+                ink::win32::close_socket(hfd);
+            }
         }
         hedge_downstream_fds_.clear();
         const int tmo = std::max(50, connect_tmo_ms);
@@ -4483,6 +4961,10 @@ private:
             socket_t fd = try_connect_once(ep.host, ep.port);
             if (fd == kInvalidSocket) continue;
             set_socket_opts(fd);
+            if (cfg_.ws_enabled && !ws_client_upgrade(fd, ep.host, ep.port, tmo)) {
+                ink::win32::close_socket(fd);
+                continue;
+            }
             const uint32_t hcap = local_cap | kPpFrameCapHedgePath;
             PpFrameHeader fh{};
             PpHandshakeAck ack{};
@@ -4493,6 +4975,7 @@ private:
                 fh.payload_bytes < sizeof(PpHandshakeAck) ||
                 !recv_exact_timeout(fd, &ack, sizeof(ack), tmo) ||
                 ack.status != static_cast<uint32_t>(PpHandshakeStatus::Ok)) {
+                ws_unregister(fd);
                 ink::win32::close_socket(fd);
                 continue;
             }
@@ -4500,6 +4983,7 @@ private:
             if (extra > 0u) {
                 std::vector<uint8_t> drain(extra);
                 if (!recv_exact_timeout(fd, drain.data(), extra, tmo)) {
+                    ws_unregister(fd);
                     ink::win32::close_socket(fd);
                     continue;
                 }
@@ -4513,6 +4997,10 @@ private:
         socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
         if (fd == kInvalidSocket) return;
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_server_upgrade(fd, cfg_.timeout_ms)) {
+            ink::win32::close_socket(fd);
+            return;
+        }
         PpFrameHeader fh{};
         PpHandshakeInfo up_hs{};
         if (!recv_exact_timeout(fd, &fh, sizeof(fh), cfg_.timeout_ms) ||
@@ -4521,6 +5009,7 @@ private:
             fh.payload_bytes != sizeof(PpHandshakeInfo) ||
             (fh.reserved & kPpFrameCapHedgePath) == 0u ||
             !recv_exact_timeout(fd, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
+            ws_unregister(fd);
             ink::win32::close_socket(fd);
             return;
         }
@@ -4541,6 +5030,7 @@ private:
         const uint32_t ack_cap = static_cast<uint32_t>(upstream_wire_quant_.load(std::memory_order_acquire)) & kPpFrameCapWireQuantMask;
         if (!send_frame_with_reserved(fd, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms, ack_cap) ||
             st != PpHandshakeStatus::Ok) {
+            ws_unregister(fd);
             ink::win32::close_socket(fd);
             return;
         }
@@ -4550,6 +5040,7 @@ private:
     void remove_hedge_upstream_fd(socket_t fd) {
         for (auto it = hedge_upstream_fds_.begin(); it != hedge_upstream_fds_.end(); ++it) {
             if (*it == fd) {
+                ws_unregister(*it);
                 ink::win32::close_socket(*it);
                 hedge_upstream_fds_.erase(it);
                 return;
@@ -4572,68 +5063,106 @@ private:
         from_hedge = false;
         from_udp = false;
         from_listen = false;
-        if (tcp_has_pending_control_frame(upstream_fd_)) {
-            ready_fd = upstream_fd_;
+        const bool has_deadline = (timeout_ms >= 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+
+        for (;;) {
+            if (cfg_.ws_enabled) {
+                bool primary_closed = false;
+                if (ws_primary_has_pending_control_frame(primary_closed) || primary_closed) {
+                    ready_fd = upstream_fd_;
+                    return true;
+                }
+                for (socket_t hfd : hedge_upstream_fds_) {
+                    if (ws_has_buffered_data(hfd)) {
+                        ready_fd = hfd;
+                        from_hedge = true;
+                        return true;
+                    }
+                }
+                if (ws_has_buffered_data(upstream_fd_)) {
+                    ready_fd = upstream_fd_;
+                    return true;
+                }
+            } else if (tcp_has_pending_control_frame(upstream_fd_)) {
+                ready_fd = upstream_fd_;
+                return true;
+            }
+
+            struct PollEntry {
+                socket_t fd;
+                int kind;
+            };
+            std::vector<PollEntry> entries;
+            entries.reserve(3u + hedge_upstream_fds_.size());
+            if (udp_rx_fd_ != kInvalidSocket) entries.push_back({udp_rx_fd_, 2});
+            for (socket_t hfd : hedge_upstream_fds_) {
+                if (hfd != kInvalidSocket) entries.push_back({hfd, 1});
+            }
+            if (upstream_fd_ != kInvalidSocket) entries.push_back({upstream_fd_, 0});
+            if (listen_fd_ != kInvalidSocket) entries.push_back({listen_fd_, 3});
+            if (entries.empty()) return false;
+
+            int wait_ms = -1;
+            if (has_deadline) {
+                wait_ms = (timeout_ms == 0) ? 0 : remaining_ms(deadline);
+                if (timeout_ms > 0 && wait_ms <= 0) return false;
+            }
+
+            socket_t cand_fd = kInvalidSocket;
+            int cand_kind = -1;
+#ifdef _WIN32
+            std::vector<WSAPOLLFD> pfds(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                pfds[i].fd = entries[i].fd;
+                pfds[i].events = POLLRDNORM;
+                pfds[i].revents = 0;
+            }
+            int r = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), wait_ms);
+            if (r <= 0) return false;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if ((pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
+                    cand_fd = entries[i].fd;
+                    cand_kind = entries[i].kind;
+                    break;
+                }
+            }
+#else
+            std::vector<pollfd> pfds(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                pfds[i].fd = entries[i].fd;
+                pfds[i].events = POLLIN;
+                pfds[i].revents = 0;
+            }
+            int r = 0;
+            for (;;) {
+                r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
+                if (r < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (r <= 0) return false;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    cand_fd = entries[i].fd;
+                    cand_kind = entries[i].kind;
+                    break;
+                }
+            }
+#endif
+            if (cand_fd == kInvalidSocket) return false;
+            if (cfg_.ws_enabled && (cand_kind == 0 || cand_kind == 1)) {
+                const auto pr = ws_pump_one_frame(cand_fd, cfg_.timeout_ms);
+                if (pr == ink::ws::PumpResult::ControlOnly) {
+                    if (timeout_ms == 0) return false;
+                    continue;
+                }
+            }
+            ready_fd = cand_fd;
+            from_hedge = (cand_kind == 1);
+            from_udp = (cand_kind == 2);
+            from_listen = (cand_kind == 3);
             return true;
         }
-        struct PollEntry {
-            socket_t fd;
-            int kind;
-        };
-        std::vector<PollEntry> entries;
-        entries.reserve(3u + hedge_upstream_fds_.size());
-        if (udp_rx_fd_ != kInvalidSocket) entries.push_back({udp_rx_fd_, 2});
-        for (socket_t hfd : hedge_upstream_fds_) {
-            if (hfd != kInvalidSocket) entries.push_back({hfd, 1});
-        }
-        if (upstream_fd_ != kInvalidSocket) entries.push_back({upstream_fd_, 0});
-        if (listen_fd_ != kInvalidSocket) entries.push_back({listen_fd_, 3});
-        if (entries.empty()) return false;
-
-#ifdef _WIN32
-        std::vector<WSAPOLLFD> pfds(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-            pfds[i].fd = entries[i].fd;
-            pfds[i].events = POLLRDNORM;
-            pfds[i].revents = 0;
-        }
-        int r = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
-        if (r <= 0) return false;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if ((pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
-                ready_fd = entries[i].fd;
-                from_hedge = (entries[i].kind == 1);
-                from_udp = (entries[i].kind == 2);
-                from_listen = (entries[i].kind == 3);
-                return true;
-            }
-        }
-        return false;
-#else
-        std::vector<pollfd> pfds(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-            pfds[i].fd = entries[i].fd;
-            pfds[i].events = POLLIN;
-            pfds[i].revents = 0;
-        }
-        int r = 0;
-        for (;;) {
-            r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (r <= 0) return false;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-                ready_fd = entries[i].fd;
-                from_hedge = (entries[i].kind == 1);
-                from_udp = (entries[i].kind == 2);
-                from_listen = (entries[i].kind == 3);
-                return true;
-            }
-        }
-        return false;
-#endif
     }
 
     uint64_t peer_downstream_free_mem_ = 0;
@@ -4686,6 +5215,7 @@ private:
 
     void close_upstream() {
         if (upstream_fd_ != kInvalidSocket) {
+            ws_unregister(upstream_fd_);
             ink::win32::close_socket(upstream_fd_);
             upstream_fd_ = kInvalidSocket;
         }
@@ -4693,6 +5223,7 @@ private:
 
     void close_downstream() {
         if (downstream_fd_ != kInvalidSocket) {
+            ws_unregister(downstream_fd_);
             ink::win32::close_socket(downstream_fd_);
             downstream_fd_ = kInvalidSocket;
         }
@@ -4766,7 +5297,7 @@ private:
         return fd;
     }
 
-    bool send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
+    bool raw_send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
         const auto* p = static_cast<const uint8_t*>(buf);
         size_t sent = 0;
         const bool has_deadline = (timeout_ms > 0);
@@ -4810,7 +5341,7 @@ private:
         return true;
     }
 
-    bool recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
+    bool raw_recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
         auto* p = static_cast<uint8_t*>(buf);
         size_t got = 0;
         const bool has_deadline = (timeout_ms > 0);
@@ -4848,6 +5379,43 @@ private:
             telemetry_.bytes_recv.fetch_add((uint64_t)r, std::memory_order_relaxed);
         }
         return true;
+    }
+
+    bool send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
+        if (!cfg_.ws_enabled) {
+            return raw_send_exact_timeout(fd, buf, n, timeout_ms);
+        }
+        auto st = ws_get(fd);
+        if (!st) return false;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::send_binary_frame(send_fn, buf, n, *st);
+    }
+
+    bool recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
+        if (!cfg_.ws_enabled) {
+            return raw_recv_exact_timeout(fd, buf, n, timeout_ms);
+        }
+        auto st = ws_get(fd);
+        if (!st) return false;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        auto recv_fn = [&](void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::recv_binary_bytes(send_fn, recv_fn, buf, n, *st);
     }
 
     bool send_frame_with_reserved(socket_t fd, PpMsgType type, const void* payload, uint32_t payload_bytes, int timeout_ms, uint32_t reserved) {

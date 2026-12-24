@@ -1,3 +1,4 @@
+#include "models/muse_glimmer/config.hpp"
 #if !defined(WARPGRID_NO_CUDA)
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
@@ -41,6 +42,7 @@ struct ExpertPoolTransportOptions {
     ink::EpWireQuantMode wire_quant_mode = ink::EpWireQuantMode::None;
     bool udp_fec_enabled = false;
     int udp_port_offset = ink::kEpUdpFecDefaultPortOffset;
+    bool ws_enabled = false;
     std::vector<std::string> hedge_peers;
 };
 #include "lifecycle.hpp"
@@ -120,6 +122,7 @@ struct GenericRunOptions {
     int loop_tool_threshold = 3;
     std::string dashboard_cors_origin;
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
+    bool use_metal = true;
     std::string vulkan_device;        // --vulkan-device <index|name substring>
     std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
     bool tp_force = false;            // --tp-force: override anti-straggler guard
@@ -156,6 +159,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.cpu_pin = o.cpu_pin;
     model.prewarm_mmap = o.prewarm_mmap;
     model.use_vulkan = o.use_vulkan;
+    model.use_metal = o.use_metal;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
     model.tp_force = o.tp_force;
@@ -1195,6 +1199,7 @@ int run_expert_bank_standby_server(
     scfg.wire_quant_mode = ep_transport.wire_quant_mode;
     scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     scfg.udp_port_offset = ep_transport.udp_port_offset;
+    scfg.ws_enabled = ep_transport.ws_enabled;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1290,6 +1295,7 @@ int run_expert_bank_server(
     scfg.wire_quant_mode = ep_transport.wire_quant_mode;
     scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     scfg.udp_port_offset = ep_transport.udp_port_offset;
+    scfg.ws_enabled = ep_transport.ws_enabled;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1399,6 +1405,7 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
     ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.ws_enabled = ep_transport.ws_enabled;
     ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     int connected_peers = 0;
@@ -1476,6 +1483,7 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
     ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.ws_enabled = ep_transport.ws_enabled;
     ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     for (const auto& peer_addr : resolved_peers) {
@@ -1554,6 +1562,7 @@ int main(int argc, char** argv) {
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     bool use_vulkan = false;
+    bool use_metal = true;
     std::string vulkan_device;
     std::string vulkan_devices;
     int vk_prefill_min_t = 0;
@@ -1923,6 +1932,9 @@ int main(int argc, char** argv) {
         else if (a == "--pp-udp-fec") {
             pp_cfg.udp_fec_enabled = true;
         }
+        else if (a == "--pp-ws") {
+            pp_cfg.ws_enabled = true;
+        }
         else if (a == "--pp-udp-port-offset") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --pp-udp-port-offset requires an integer\n");
@@ -2010,6 +2022,9 @@ int main(int argc, char** argv) {
         else if (a == "--ep-udp-fec") {
             ep_transport.udp_fec_enabled = true;
         }
+        else if (a == "--ep-ws") {
+            ep_transport.ws_enabled = true;
+        }
         else if (a == "--ep-udp-port-offset") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --ep-udp-port-offset requires an integer\n");
@@ -2042,6 +2057,10 @@ int main(int argc, char** argv) {
         else if (a == "--warplink-udp-fec") {
             pp_cfg.udp_fec_enabled = true;
             ep_transport.udp_fec_enabled = true;
+        }
+        else if (a == "--warplink-ws") {
+            pp_cfg.ws_enabled = true;
+            ep_transport.ws_enabled = true;
         }
         else if (a == "--warplink-udp-port-offset") {
             if (i + 1 >= argc) {
@@ -2167,7 +2186,7 @@ int main(int argc, char** argv) {
         else if (a == "--backend" && i + 1 < argc) {
             const auto bc = warpgrid::vulkan::parse_backend_choice(argv[++i]);
             if (bc == warpgrid::vulkan::BackendChoice::Vulkan) use_vulkan = true;
-            else if (bc == warpgrid::vulkan::BackendChoice::Cpu) { use_vulkan = false; vulkan_device.clear(); vulkan_devices.clear(); }
+            else if (bc == warpgrid::vulkan::BackendChoice::Cpu) { use_vulkan = false; use_metal = false; vulkan_device.clear(); vulkan_devices.clear(); }
             else if (bc == warpgrid::vulkan::BackendChoice::Invalid) {
                 fprintf(stderr, "Error: unknown --backend '%s' (expected: vulkan, cpu, auto)\n", argv[i]);
                 return 1;
@@ -2263,10 +2282,12 @@ int main(int argc, char** argv) {
                     "  --ep-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small Expert Pool payloads (<= 32 KiB)\n"
                     "  --ep-udp-port-offset N UDP port offset relative to TCP port for --ep-udp-fec (default: 100)\n"
                     "  --ep-hedge-peers <L>   Comma-separated backup Expert Bank endpoints for multi-path hedged dispatch\n"
+                    "  --ep-ws                Enable RFC 6455 binary WebSocket framing for Expert Pool TCP connections (L7 proxy traversal)\n"
                     "  --warplink-wire-quant <M>  Unified WarpLink wire quantization (sets both --pp-wire-quant and --ep-wire-quant)\n"
                     "  --warplink-udp-fec     Unified WarpLink UDP+XOR-FEC fast path (enables both --pp-udp-fec and --ep-udp-fec)\n"
                     "  --warplink-udp-port-offset N Unified WarpLink UDP port offset (sets both --pp-udp-port-offset and --ep-udp-port-offset)\n"
                     "  --warplink-hedge-peers <L> Unified WarpLink multi-path hedge peers (sets both --pp-hedge-peers and --ep-hedge-peers)\n"
+                    "  --warplink-ws          Unified WarpLink RFC 6455 binary WebSocket framing (enables both --pp-ws and --ep-ws)\n"
                     "  --discover             Enable zero-config LAN UDP multicast announcement/discovery (239.255.77.71:9199)\n"
                     "  --seed <host:port>     Register with or discover peers from a TCP cluster seed registry\n"
                     "  --seed-serve <port>    Run standalone lightweight TCP cluster seed registry server on <port>\n"
@@ -2282,6 +2303,7 @@ int main(int argc, char** argv) {
                     "  --pp-hedge-peers <L>   Comma-separated backup PP endpoints for multi-path hedged sends\n"
                     "  --pp-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small PP activations\n"
                     "  --pp-udp-port-offset N UDP port offset relative to TCP port for --pp-udp-fec (default: 100)\n"
+                    "  --pp-ws                Enable RFC 6455 binary WebSocket framing for PP TCP connections (L7 proxy traversal)\n"
                     "  --proxy                Run CPU-only stateless OpenAI-compatible HA failover & SSE stream-splicing proxy\n"
                     "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
                     "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"
@@ -2425,13 +2447,16 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: --pp-role %s requires --pp-listen <[host:]port>\n", ink::pp_role_name(pp_cfg.role));
             return 1;
         }
-        if (!dflash2_dir.empty()) {
-            fprintf(stderr, "Error: --pp-role does not yet support --dflash2 speculative decoding\n");
+        if (pp_cfg.role != ink::PpRole::Head && (!dflash2_dir.empty() || !draft_model_path.empty() || spec_ngram || draft_k > 0)) {
+            fprintf(stderr, "Error: speculative drafters (--dflash2 / --draft-model / --spec-ngram / --draft-k) are only supported on --pp-role head\n");
             return 1;
         }
-        if (pp_cfg.role != ink::PpRole::Head && (!draft_model_path.empty() || spec_ngram || draft_k > 0)) {
-            fprintf(stderr, "Error: speculative drafters (--draft-model / --spec-ngram / --draft-k) are only supported on --pp-role head\n");
+        if (!dflash2_dir.empty() && !ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
+            fprintf(stderr, "Error: --pp-role + --dflash2 is currently only supported on Muse-Glimmer-1.5\n");
             return 1;
+        }
+        if (pp_cfg.role == ink::PpRole::Head && !dflash2_dir.empty() && !pp_wan_cfg.spec_batch_explicit) {
+            pp_wan_cfg.spec_batch_enabled = true;
         }
     }
 
@@ -2617,6 +2642,7 @@ int main(int argc, char** argv) {
             o.dashboard = dashboard;
             o.dashboard_cors_origin = dashboard_cors_origin;
             o.use_vulkan = use_vulkan;
+            o.use_metal = use_metal;
             o.vulkan_device = vulkan_device;
             o.vulkan_devices = vulkan_devices;
             o.vk_prefill_min_t = vk_prefill_min_t;
