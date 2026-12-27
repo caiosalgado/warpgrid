@@ -1372,6 +1372,145 @@ __global__ void mg_attn_gated_kernel(
         pos, kv_head, Hkv, HD, kv_cap, sliding_window);
 }
 
+__global__ void mg_attn_t1_strided8_c10_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    float* __restrict__ d_split_m,
+    float* __restrict__ d_split_l,
+    float* __restrict__ d_split_o,
+    const int32_t* __restrict__ d_start_pos,
+    int start_pos_fallback,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    int sliding_window) {
+    constexpr int kNWarps = 16;
+    constexpr int kReps = 2;
+    constexpr int kTJ = kNWarps * kReps;
+    const int h = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (h >= Hq || s >= 8 || wid >= kNWarps) return;
+
+    const int pos = d_start_pos ? *d_start_pos : start_pos_fallback;
+    const int k_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+    const int k_end = pos + 1;
+    const float scale = rsqrtf((float)HD);
+    const int kv_head = h / (Hq / Hkv);
+    if (HD != 128) return;
+
+    const __nv_bfloat16* q_head = q + (size_t)h * 128u;
+    const uint2 qv = reinterpret_cast<const uint2*>(q_head)[lane];
+    const float2 qf0 = mg_bf16x2_u32_to_f32x2(qv.x);
+    const float2 qf1 = mg_bf16x2_u32_to_f32x2(qv.y);
+
+    __shared__ __align__(16) uint16_t sh_v[kTJ][128];
+    __shared__ float sh_dot[kTJ];
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float o_d = 0.0f;
+
+    // Cooperative W16T32 strided-8 (<16, 2>, 512t): 16 warps x 2 hoisted keys/warp load K+V
+    // and compute 32 QK dots in parallel, followed by exact native serial-j online softmax +
+    // 128-thread parallel PV (bit-exact).
+    int k_base = k_start + s;
+    int slot_w = (k_base + wid * 8) % kv_cap;
+    const int inc_w = (kNWarps * 8) % kv_cap;
+
+    for (; k_base < k_end; k_base += kTJ * 8) {
+        const int rem = ((k_end - 1 - k_base) >> 3) + 1;
+        const int n_valid = (rem < kTJ) ? rem : kTJ;
+
+        uint2 kv[kReps];
+        #pragma unroll
+        for (int r = 0; r < kReps; ++r) {
+            const int u = wid + r * kNWarps;
+            const int slot_k = slot_w;
+            slot_w += inc_w;
+            if (slot_w >= kv_cap) slot_w -= kv_cap;
+            if (u < n_valid) {
+                const size_t base = ((size_t)slot_k * (size_t)Hkv + (size_t)kv_head) * 128u;
+                kv[r] = reinterpret_cast<const uint2*>(k_cache + base)[lane];
+                const uint2 vv = reinterpret_cast<const uint2*>(v_cache + base)[lane];
+                *reinterpret_cast<uint2*>(&sh_v[u][lane * 4]) = vv;
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < kReps; ++r) {
+            const int u = wid + r * kNWarps;
+            if (u < n_valid) {
+                const float2 kf0 = mg_bf16x2_u32_to_f32x2(kv[r].x);
+                const float2 kf1 = mg_bf16x2_u32_to_f32x2(kv[r].y);
+                float d = fmaf(qf0.x, kf0.x, fmaf(qf0.y, kf0.y, fmaf(qf1.x, kf1.x, qf1.y * kf1.y)));
+                const float dot = mg_warp_sum(d) * scale;
+                if (lane == 0) sh_dot[u] = dot;
+            }
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            for (int u = 0; u < n_valid; ++u) {
+                const float dot = sh_dot[u];
+                const float m_new = fmaxf(m_w, dot);
+                const float alpha = expf(m_w - m_new);
+                const float p = expf(dot - m_new);
+                l_w = l_w * alpha + p;
+                const float vf = __uint_as_float((uint32_t)sh_v[u][tid] << 16);
+                o_d = fmaf(p, vf, o_d * alpha);
+                m_w = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    const int hs = h * 8 + s;
+    if (tid == 0) {
+        d_split_m[hs] = m_w;
+        d_split_l[hs] = l_w;
+    }
+    if (tid < 128) {
+        d_split_o[(size_t)hs * 128u + (size_t)tid] = o_d;
+    }
+}
+
+__global__ void mg_attn_t1_strided8_c10_reduce_kernel(
+    const float* __restrict__ d_split_m,
+    const float* __restrict__ d_split_l,
+    const float* __restrict__ d_split_o,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int Hq) {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (h >= Hq || d >= 128) return;
+
+    const int base_hs = h * 8;
+    float m_all = -FLT_MAX;
+    for (int w = 0; w < 8; ++w) {
+        m_all = fmaxf(m_all, d_split_m[base_hs + w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        const float lw = d_split_l[base_hs + w];
+        if (lw > 0.0f) {
+            const float fac = expf(d_split_m[base_hs + w] - m_all);
+            l_all += lw * fac;
+            o_all += d_split_o[(size_t)(base_hs + w) * 128u + (size_t)d] * fac;
+        }
+    }
+    const float val = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+    const float g = mg_bf2f(gate[(size_t)h * 128u + (size_t)d]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out[(size_t)h * 128u + (size_t)d] = mg_f2bf(val * sig);
+}
+
 __global__ void mg_attn_gated_batch_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ gate,
@@ -2649,6 +2788,67 @@ __global__ void mg_argmax_f32_kernel(
     if (threadIdx.x == 0) d_out_ids[b] = sm_i[0];
 }
 
+__global__ void mg_argmax_f32_t1_stage1_kernel(
+    const float* __restrict__ logits,
+    int V,
+    float* __restrict__ d_part_v,
+    int32_t* __restrict__ d_part_i) {
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float best_v = -FLT_MAX;
+    int32_t best_i = 0;
+    for (int i = blockIdx.x * blockDim.x + tid; i < V; i += stride) {
+        const float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    __shared__ float sm_v[256];
+    __shared__ int32_t sm_i[256];
+    sm_v[tid] = best_v;
+    sm_i[tid] = best_i;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sm_v[tid + s] > sm_v[tid] ||
+                (sm_v[tid + s] == sm_v[tid] && sm_i[tid + s] < sm_i[tid])) {
+                sm_v[tid] = sm_v[tid + s];
+                sm_i[tid] = sm_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_part_v[blockIdx.x] = sm_v[0];
+        d_part_i[blockIdx.x] = sm_i[0];
+    }
+}
+
+__global__ void mg_argmax_f32_t1_stage2_kernel(
+    const float* __restrict__ d_part_v,
+    const int32_t* __restrict__ d_part_i,
+    int n_parts,
+    int32_t* __restrict__ d_out_ids) {
+    const int tid = threadIdx.x;
+    __shared__ float sm_v[256];
+    __shared__ int32_t sm_i[256];
+    sm_v[tid] = (tid < n_parts) ? d_part_v[tid] : -FLT_MAX;
+    sm_i[tid] = (tid < n_parts) ? d_part_i[tid] : 0;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sm_v[tid + s] > sm_v[tid] ||
+                (sm_v[tid + s] == sm_v[tid] && sm_i[tid + s] < sm_i[tid])) {
+                sm_v[tid] = sm_v[tid + s];
+                sm_i[tid] = sm_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) d_out_ids[0] = sm_i[0];
+}
+
 __global__ void mg_gather_kv_ptrs_kernel(
     const int32_t* __restrict__ d_batch_slots,
     __nv_bfloat16* const* __restrict__ d_slot_k_ptrs,
@@ -3727,6 +3927,31 @@ void launch_mg_attn_gated(
         T, Hq, Hkv, HD, kv_cap, sliding_window);
 }
 
+void launch_mg_attn_gated_t1_strided8_c10(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    __nv_bfloat16* out,
+    float* d_split_m,
+    float* d_split_l,
+    float* d_split_o,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    int sliding_window,
+    cudaStream_t stream) {
+    if (Hq <= 0 || Hkv <= 0 || HD != 128 || kv_cap <= 0) return;
+    mg_attn_t1_strided8_c10_stage1_kernel<<<dim3(Hq, 8), dim3(512), 0, stream>>>(
+        q, k_cache, v_cache, d_split_m, d_split_l, d_split_o,
+        d_start_pos, start_pos_fallback, Hq, Hkv, HD, kv_cap, sliding_window);
+    mg_attn_t1_strided8_c10_reduce_kernel<<<dim3(Hq), dim3(128), 0, stream>>>(
+        d_split_m, d_split_l, d_split_o, gate, out, Hq);
+}
+
 void launch_mg_attn_gated_batch(
     const __nv_bfloat16* q,
     const __nv_bfloat16* gate,
@@ -3889,6 +4114,21 @@ void launch_mg_argmax_f32(
     if (B <= 0 || V <= 0) return;
     mg_argmax_f32_kernel<<<dim3(B), dim3(256), 0, stream>>>(
         logits, B, V, d_out_ids);
+}
+
+void launch_mg_argmax_f32_t1_par2(
+    const float* logits,
+    int V,
+    float* d_part_v,
+    int32_t* d_part_i,
+    int32_t* d_out_ids,
+    cudaStream_t stream) {
+    if (V <= 0 || !d_part_v || !d_part_i) return;
+    constexpr int kParts = 256;
+    mg_argmax_f32_t1_stage1_kernel<<<dim3(kParts), dim3(256), 0, stream>>>(
+        logits, V, d_part_v, d_part_i);
+    mg_argmax_f32_t1_stage2_kernel<<<dim3(1), dim3(256), 0, stream>>>(
+        d_part_v, d_part_i, kParts, d_out_ids);
 }
 
 void launch_mg_sample_f32_batch(

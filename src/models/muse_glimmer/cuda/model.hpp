@@ -158,6 +158,16 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
+    bool use_t1_strided8_attn = false;
+    float* d_t1_s8_m = nullptr;
+    float* d_t1_s8_l = nullptr;
+    float* d_t1_s8_o = nullptr;
+    float* d_t1_argmax_val = nullptr;
+    int32_t* d_t1_argmax_idx = nullptr;
+    uint64_t t1_strided8_attn_launches = 0;
+    uint64_t t1_strided8_attn_graph_replays = 0;
+    std::vector<uint64_t> t1_strided8_attn_slot_captures;
+    std::vector<uint64_t> t1_strided8_attn_slot_replays;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
@@ -249,6 +259,7 @@ public:
     float* h_dry_vals_pinned = nullptr;
 
     std::vector<cudaGraphExec_t> decode_graphs;
+    std::vector<uint8_t> decode_graphs_t1_s8;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_logits_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;

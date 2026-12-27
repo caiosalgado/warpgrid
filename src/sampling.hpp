@@ -1,8 +1,11 @@
 #pragma once
 #include "json.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <string>
@@ -1446,6 +1449,230 @@ inline int32_t sample_from_distribution(
         if (r < acc) return kv.second;
     }
     return dist.back().second;
+}
+
+struct MgCpuTopK64Stats {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> fast_hits{0};
+    std::atomic<uint64_t> fallback_nonfinite{0};
+    std::atomic<uint64_t> fallback_boundary{0};
+};
+
+inline MgCpuTopK64Stats& mg_cpu_topk64_stats() {
+    static MgCpuTopK64Stats s;
+    return s;
+}
+
+inline void reset_mg_cpu_topk64_stats() {
+    auto& s = mg_cpu_topk64_stats();
+    s.calls.store(0, std::memory_order_relaxed);
+    s.fast_hits.store(0, std::memory_order_relaxed);
+    s.fallback_nonfinite.store(0, std::memory_order_relaxed);
+    s.fallback_boundary.store(0, std::memory_order_relaxed);
+}
+
+inline bool parse_mg_cpu_topk64_env(const char* val) {
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+}
+
+inline bool mg_cpu_topk64_env_enabled() {
+    static const bool enabled = parse_mg_cpu_topk64_env(std::getenv("WARPGRID_MG_CPU_TOPK64"));
+    return enabled;
+}
+
+inline bool mg_cpu_topk64_dispatch_allowed(
+    bool is_muse, int batch_size, int max_slots, int tp_size, bool pp_enabled, bool env_enabled) {
+    return is_muse && (batch_size == 1) && (max_slots == 1) && (tp_size == 1) && !pp_enabled && env_enabled;
+}
+
+inline void log_mg_cpu_topk64_stats() {
+    if (!mg_cpu_topk64_env_enabled()) return;
+    const auto& s = mg_cpu_topk64_stats();
+    const uint64_t calls = s.calls.load(std::memory_order_relaxed);
+    if (calls == 0) return;
+    const uint64_t hits = s.fast_hits.load(std::memory_order_relaxed);
+    const uint64_t fb_nf = s.fallback_nonfinite.load(std::memory_order_relaxed);
+    const uint64_t fb_bd = s.fallback_boundary.load(std::memory_order_relaxed);
+    fprintf(stderr,
+            "[warpgrid-mg-cpu-topk64] calls=%llu fast_hits=%llu fallback_nonfinite=%llu fallback_boundary=%llu\n",
+            static_cast<unsigned long long>(calls),
+            static_cast<unsigned long long>(hits),
+            static_cast<unsigned long long>(fb_nf),
+            static_cast<unsigned long long>(fb_bd));
+}
+
+inline std::vector<std::pair<double, int32_t>> build_filtered_distribution_muse_b1_optin(
+    const float* logits, int vocab_size, float temp, float top_p,
+    bool allow_fast,
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0,
+    float min_p = 0.0f,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties = nullptr) {
+    constexpr int kMuseVocabSize = 202048;
+    constexpr int kMuseTopK = 64;
+    constexpr int kHeapSize = kMuseTopK + 1;
+
+    const bool has_bias = (bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f);
+    const bool has_dry = (dry_penalties != nullptr && !dry_penalties->empty());
+    if (!allow_fast || !logits ||
+        vocab_size != kMuseVocabSize ||
+        top_k != kMuseTopK ||
+        !(temp > 0.0f) ||
+        min_p > 0.0f ||
+        softcap != 0.0f ||
+        has_bias ||
+        has_dry) {
+        return build_filtered_distribution(
+            logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    }
+
+    auto& stats = mg_cpu_topk64_stats();
+    stats.calls.fetch_add(1, std::memory_order_relaxed);
+
+    const float inv_t = 1.0f / temp;
+    if (!std::isfinite(inv_t)) {
+        stats.fallback_nonfinite.fetch_add(1, std::memory_order_relaxed);
+        return build_filtered_distribution(
+            logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    }
+
+    float max_l = logits[0];
+    for (int i = 1; i < vocab_size; ++i) {
+        if (logits[i] > max_l) max_l = logits[i];
+    }
+    if (!std::isfinite(max_l)) {
+        stats.fallback_nonfinite.fetch_add(1, std::memory_order_relaxed);
+        return build_filtered_distribution(
+            logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    }
+
+    struct Cand {
+        float dv;
+        int32_t id;
+    };
+    auto is_worse = [](const Cand& a, const Cand& b) {
+        if (a.dv != b.dv) return a.dv < b.dv;
+        return a.id > b.id;
+    };
+
+    Cand heap[kHeapSize];
+    for (int i = 0; i < kHeapSize; ++i) {
+        const float dv = logits[i] - max_l;
+        if (std::isnan(dv)) {
+            stats.fallback_nonfinite.fetch_add(1, std::memory_order_relaxed);
+            return build_filtered_distribution(
+                logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+        }
+        heap[i] = {dv, i};
+    }
+
+    auto sift_down = [&](int idx) {
+        while (true) {
+            const int left = 2 * idx + 1;
+            if (left >= kHeapSize) break;
+            int smallest = left;
+            const int right = left + 1;
+            if (right < kHeapSize && is_worse(heap[right], heap[left])) {
+                smallest = right;
+            }
+            if (!is_worse(heap[smallest], heap[idx])) break;
+            std::swap(heap[idx], heap[smallest]);
+            idx = smallest;
+        }
+    };
+    for (int i = (kHeapSize / 2) - 1; i >= 0; --i) {
+        sift_down(i);
+    }
+
+    float worst_dv = heap[0].dv;
+    for (int i = kHeapSize; i < vocab_size; ++i) {
+        const float dv = logits[i] - max_l;
+        if (!(dv < worst_dv)) {
+            if (std::isnan(dv)) {
+                stats.fallback_nonfinite.fetch_add(1, std::memory_order_relaxed);
+                return build_filtered_distribution(
+                    logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+            }
+            if (dv > worst_dv) {
+                heap[0] = {dv, i};
+                sift_down(0);
+                worst_dv = heap[0].dv;
+            }
+        }
+    }
+
+    std::sort(heap, heap + kHeapSize, [](const Cand& a, const Cand& b) {
+        if (a.dv != b.dv) return a.dv > b.dv;
+        return a.id < b.id;
+    });
+
+    double w[kHeapSize];
+    for (int j = 0; j < kHeapSize; ++j) {
+        w[j] = std::exp(static_cast<double>(heap[j].dv) * static_cast<double>(inv_t));
+    }
+    if (!std::isfinite(w[0]) || !std::isfinite(w[kMuseTopK - 1]) || !std::isfinite(w[kMuseTopK])) {
+        stats.fallback_nonfinite.fetch_add(1, std::memory_order_relaxed);
+        return build_filtered_distribution(
+            logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    }
+    if (!(w[kMuseTopK - 1] > w[kMuseTopK] && w[kMuseTopK] > 0.0)) {
+        stats.fallback_boundary.fetch_add(1, std::memory_order_relaxed);
+        return build_filtered_distribution(
+            logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    }
+
+    std::vector<std::pair<double, int32_t>> probs;
+    probs.reserve(kMuseTopK);
+    for (int j = 0; j < kMuseTopK; ++j) {
+        probs.emplace_back(w[j], heap[j].id);
+    }
+
+    auto cmp_desc = [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    std::sort(probs.begin(), probs.end(), cmp_desc);
+
+    double sum = 0.0;
+    for (const auto& kv : probs) sum += kv.first;
+
+    if (top_p < 1.0f) {
+        size_t cut = 1;
+        if (top_p > 0.0f) {
+            double cum = 0.0;
+            cut = probs.size();
+            for (size_t i = 0; i < probs.size(); ++i) {
+                cum += probs[i].first / sum;
+                if (cum >= static_cast<double>(top_p)) {
+                    cut = i + 1;
+                    break;
+                }
+            }
+        }
+        probs.resize(cut);
+        sum = 0.0;
+        for (const auto& kv : probs) sum += kv.first;
+    }
+
+    const double inv_sum = 1.0 / sum;
+    for (auto& kv : probs) kv.first *= inv_sum;
+    stats.fast_hits.fetch_add(1, std::memory_order_relaxed);
+    return probs;
+}
+
+inline int32_t sample_token_muse_b1_optin(
+    const float* logits, int vocab_size, float temp, float top_p, std::mt19937& rng,
+    bool allow_fast,
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0,
+    float min_p = 0.0f,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties = nullptr) {
+    const bool has_dry = (dry_penalties != nullptr && !dry_penalties->empty());
+    if (temp <= 0.0f && !has_dry && !(bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f)) {
+        return argmax_token(logits, vocab_size);
+    }
+    auto dist = build_filtered_distribution_muse_b1_optin(
+        logits, vocab_size, temp, top_p, allow_fast,
+        softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
+    return sample_from_distribution(dist, rng);
 }
 
 inline int32_t sample_token(

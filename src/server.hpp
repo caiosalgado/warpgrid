@@ -64,6 +64,14 @@ inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, in
     return false;
 }
 
+template <typename M>
+inline bool model_pp_enabled_compat(const M& model) {
+    if constexpr (requires(const M& m) { m.pp_cfg.enabled(); }) {
+        return model.pp_cfg.enabled();
+    }
+    return false;
+}
+
 template <typename M, typename ImagesT>
 inline void try_prepare_slot_mrope(M& model, int slot_id, const ImagesT& images,
                                    const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
@@ -1378,8 +1386,14 @@ class OpenAIServer : public HttpServerBase {
                             }
                             r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
                         }
-                        first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                                 eff_softcap, -1, 0.0f, r->top_k, r->min_p);
+                        const bool allow_mg_cpu_topk64 = mg_cpu_topk64_dispatch_allowed(
+                            tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer,
+                            static_cast<int>(active.size()), model_.max_slots, model_.tp_size,
+                            model_pp_enabled_compat(model_), mg_cpu_topk64_env_enabled());
+                        first_tok = sample_token_muse_b1_optin(
+                            logits.data(), (int)logits.size(), r->temperature, r->top_p, r->rng,
+                            allow_mg_cpu_topk64,
+                            eff_softcap, -1, 0.0f, r->top_k, r->min_p);
                         if (last && r->return_logprobs) {
                             r->push_logprob(
                                 compute_token_logprob(logits.data(), (int)logits.size(),
@@ -2203,9 +2217,14 @@ class OpenAIServer : public HttpServerBase {
                                             }
                                             r->penalty_tracker.apply_logits(row_logits, model_.cfg.unpadded_vocab_size);
                                         }
-                                        next_tok = sample_token(
+                                        const bool allow_mg_cpu_topk64 = mg_cpu_topk64_dispatch_allowed(
+                                            tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer,
+                                            B, model_.max_slots, model_.tp_size,
+                                            model_pp_enabled_compat(model_), mg_cpu_topk64_env_enabled());
+                                        next_tok = sample_token_muse_b1_optin(
                                             row_logits, model_.cfg.unpadded_vocab_size,
                                             r->temperature, r->top_p, r->rng,
+                                            allow_mg_cpu_topk64,
                                             eff_softcap,
                                             btok, tb, r->top_k, r->min_p, dp);
                                         if (r->return_logprobs) {
@@ -2723,11 +2742,17 @@ class OpenAIServer : public HttpServerBase {
                             }
                             r->penalty_tracker.apply_logits(row_logits, model_.cfg.unpadded_vocab_size);
                         }
-                        h_out[b] = sample_token(row_logits,
-                                                model_.cfg.unpadded_vocab_size,
-                                                r->temperature, r->top_p, r->rng,
-                                                eff_softcap,
-                                                btok, tb, r->top_k, r->min_p, dp);
+                        const bool allow_mg_cpu_topk64 = mg_cpu_topk64_dispatch_allowed(
+                            tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer,
+                            B, model_.max_slots, model_.tp_size,
+                            model_pp_enabled_compat(model_), mg_cpu_topk64_env_enabled());
+                        h_out[b] = sample_token_muse_b1_optin(
+                            row_logits,
+                            model_.cfg.unpadded_vocab_size,
+                            r->temperature, r->top_p, r->rng,
+                            allow_mg_cpu_topk64,
+                            eff_softcap,
+                            btok, tb, r->top_k, r->min_p, dp);
                         if (r->return_logprobs) {
                             r->push_logprob(
                                 compute_token_logprob(row_logits, model_.cfg.unpadded_vocab_size,

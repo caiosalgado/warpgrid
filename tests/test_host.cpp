@@ -48272,6 +48272,197 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
     run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
     run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
+    run_test("mg_cpu_topk64_optin_exact_and_masks", []() {
+        constexpr int V = 202048;
+        constexpr int K = 64;
+
+        // 1. Env parsing (strictly opt-in "1") & dispatch guard (strictly Muse B=1 max_slots=1 tp=1 !pp)
+        EXPECT_TRUE(!ink::parse_mg_cpu_topk64_env(nullptr));
+        EXPECT_TRUE(!ink::parse_mg_cpu_topk64_env(""));
+        EXPECT_TRUE(!ink::parse_mg_cpu_topk64_env("0"));
+        EXPECT_TRUE(!ink::parse_mg_cpu_topk64_env("true"));
+        EXPECT_TRUE(!ink::parse_mg_cpu_topk64_env("10"));
+        EXPECT_TRUE(ink::parse_mg_cpu_topk64_env("1"));
+
+        EXPECT_TRUE(ink::mg_cpu_topk64_dispatch_allowed(true, 1, 1, 1, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 1, 2, 1, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 1, 16, 1, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 2, 1, 1, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 1, 1, 2, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 1, 1, 1, true, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(false, 1, 1, 1, false, true));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_dispatch_allowed(true, 1, 1, 1, false, false));
+
+        auto bit_equal_dist = [](const std::vector<std::pair<double, int32_t>>& a,
+                                 const std::vector<std::pair<double, int32_t>>& b) -> bool {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].second != b[i].second) return false;
+                uint64_t ba = 0, bb = 0;
+                std::memcpy(&ba, &a[i].first, sizeof(double));
+                std::memcpy(&bb, &b[i].first, sizeof(double));
+                if (ba != bb) return false;
+            }
+            return true;
+        };
+
+        auto check_exact = [&](const std::vector<float>& logits, float temp, float top_p,
+                               uint32_t seed, int expected_kind /*0=hit,1=nf,2=bd*/) {
+            ink::reset_mg_cpu_topk64_stats();
+            auto ref_dist = ink::build_filtered_distribution(
+                logits.data(), (int)logits.size(), temp, top_p, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            auto opt_dist = ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), (int)logits.size(), temp, top_p, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            EXPECT_TRUE(bit_equal_dist(ref_dist, opt_dist));
+
+            const auto& st = ink::mg_cpu_topk64_stats();
+            EXPECT_EQ(st.calls.load(), 1u);
+            EXPECT_EQ(st.fast_hits.load(), expected_kind == 0 ? 1u : 0u);
+            EXPECT_EQ(st.fallback_nonfinite.load(), expected_kind == 1 ? 1u : 0u);
+            EXPECT_EQ(st.fallback_boundary.load(), expected_kind == 2 ? 1u : 0u);
+
+            std::mt19937 rng_ref(seed);
+            std::mt19937 rng_opt(seed);
+            for (int d = 0; d < 8; ++d) {
+                int32_t t_ref = ink::sample_token(
+                    logits.data(), (int)logits.size(), temp, top_p, rng_ref, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+                int32_t t_opt = ink::sample_token_muse_b1_optin(
+                    logits.data(), (int)logits.size(), temp, top_p, rng_opt, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+                EXPECT_EQ(t_ref, t_opt);
+                EXPECT_EQ(rng_ref(), rng_opt());
+            }
+            EXPECT_EQ(st.calls.load(),
+                      st.fast_hits.load() + st.fallback_nonfinite.load() + st.fallback_boundary.load());
+        };
+
+        // 2. Counterexample 1 (FP32 shift collapse: v[1]-1.0f == v[64]-1.0f == -1.0f)
+        {
+            std::vector<float> logits(V, -18.0f);
+            logits[0] = 1.0f;
+            for (int i = 1; i <= 64; ++i) logits[i] = static_cast<float>(i) * 1e-10f;
+            check_exact(logits, 1.0f, 0.95f, 101u, /*fallback_boundary=*/2);
+            auto dist = ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            bool has_id1 = false, has_id64 = false;
+            for (const auto& kv : dist) {
+                if (kv.second == 1) has_id1 = true;
+                if (kv.second == 64) has_id64 = true;
+            }
+            EXPECT_TRUE(has_id1);
+            EXPECT_TRUE(!has_id64);
+        }
+
+        // 3. Counterexample 2 (double exp collapse near 0: dv distinct, exp(dv) == 1.0 for 0..64)
+        {
+            std::vector<float> logits(V, -18.0f);
+            logits[0] = 0.0f;
+            for (int i = 1; i <= 64; ++i) logits[i] = static_cast<float>(i - 65) * 1e-19f;
+            check_exact(logits, 1.0f, 0.95f, 202u, /*fallback_boundary=*/2);
+            auto dist = ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            bool has_id1 = false, has_id64 = false;
+            for (const auto& kv : dist) {
+                if (kv.second == 1) has_id1 = true;
+                if (kv.second == 64) has_id64 = true;
+            }
+            EXPECT_TRUE(has_id1);
+            EXPECT_TRUE(!has_id64);
+        }
+
+        // 4. Counterexample 3 (exact 64 positive weights, top_p=1.0 skips partial_sort & preserves ID order)
+        {
+            std::vector<float> logits(V, -18.0f);
+            for (int i = 0; i <= 62; ++i) logits[i] = -0.01f;
+            logits[63] = 0.0f;
+            check_exact(logits, 0.01f, 1.0f, 303u, /*fallback_boundary=*/2);
+            auto dist = ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 0.01f, 1.0f, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            EXPECT_EQ(dist.size(), 64u);
+            EXPECT_EQ(dist[0].second, 0);
+            EXPECT_EQ(dist[63].second, 63);
+        }
+
+        // 5. Grammar -inf masks (<=64 valid -> fallback; >=65 valid -> fast hit)
+        {
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+            const int valid_counts[] = {0, 1, 2, 16, 63, 64, 65, 100, 1024};
+            for (int vc : valid_counts) {
+                std::vector<float> logits(V, neg_inf);
+                for (int j = 0; j < vc; ++j) {
+                    const int idx = (j * 197 + 13) % V;
+                    logits[idx] = -0.02f * static_cast<float>(j);
+                }
+                const int exp_kind = (vc == 0) ? 1 : ((vc <= 64) ? 2 : 0);
+                check_exact(logits, 1.0f, 0.95f, 400u + static_cast<uint32_t>(vc), exp_kind);
+                check_exact(logits, 1.0f, 1.0f, 500u + static_cast<uint32_t>(vc), exp_kind);
+            }
+        }
+
+        // 6. Non-finite inputs (NaN at 0, NaN in tail, +inf)
+        {
+            std::vector<float> logits(V, -5.0f);
+            for (int i = 0; i < 100; ++i) logits[i] = 2.0f - 0.01f * static_cast<float>(i);
+            logits[0] = std::numeric_limits<float>::quiet_NaN();
+            check_exact(logits, 1.0f, 0.95f, 601u, /*fallback_nonfinite=*/1);
+
+            logits[0] = 2.0f;
+            logits[123456] = std::numeric_limits<float>::quiet_NaN();
+            check_exact(logits, 1.0f, 0.95f, 602u, /*fallback_nonfinite=*/1);
+
+            logits[123456] = std::numeric_limits<float>::infinity();
+            check_exact(logits, 1.0f, 0.95f, 603u, /*fallback_nonfinite=*/1);
+        }
+
+        // 7. Normal & spiky V=202048 distributions -> fast_hits with exact bit parity
+        {
+            std::mt19937 gen(20261225u);
+            std::normal_distribution<float> nd(0.0f, 2.5f);
+            std::vector<float> normal_logits(V);
+            for (int i = 0; i < V; ++i) normal_logits[i] = nd(gen);
+            check_exact(normal_logits, 1.0f, 0.95f, 701u, /*fast_hit=*/0);
+            check_exact(normal_logits, 0.7f, 0.95f, 702u, /*fast_hit=*/0);
+            check_exact(normal_logits, 1.0f, 1.0f, 703u, /*fast_hit=*/0);
+            check_exact(normal_logits, 0.6f, 0.5f, 704u, /*fast_hit=*/0);
+
+            std::vector<float> spiky_logits = normal_logits;
+            spiky_logits[77777] = 18.5f;
+            spiky_logits[12345] = 16.0f;
+            check_exact(spiky_logits, 1.0f, 0.95f, 705u, /*fast_hit=*/0);
+        }
+
+        // 8. Guard bypasses (must NOT increment calls)
+        {
+            std::vector<float> logits(V, -3.0f);
+            for (int i = 0; i < 80; ++i) logits[i] = 1.0f - 0.01f * static_cast<float>(i);
+            ink::reset_mg_cpu_topk64_stats();
+            std::vector<std::pair<int32_t, float>> dry = {{0, 0.5f}};
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, /*allow_fast=*/false, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V - 1, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, 32, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.05f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 20.0f, -1, 0.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, 0, 1.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.0f, &dry);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f,
+                ink::mg_cpu_topk64_dispatch_allowed(true, 1, 2, 1, false, true),
+                0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 1.0f, 0.95f,
+                ink::mg_cpu_topk64_dispatch_allowed(true, 1, 16, 1, false, true),
+                0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            (void)ink::build_filtered_distribution_muse_b1_optin(
+                logits.data(), V, 0.0f, 0.95f, true, 0.0f, -1, 0.0f, K, 0.0f, nullptr);
+            EXPECT_EQ(ink::mg_cpu_topk64_stats().calls.load(), 0u);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

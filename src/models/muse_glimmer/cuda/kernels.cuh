@@ -138,6 +138,24 @@ void launch_mg_attn_gated(
     int sliding_window,
     cudaStream_t stream);
 
+void launch_mg_attn_gated_t1_strided8_c10(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    __nv_bfloat16* out,
+    float* d_split_m,
+    float* d_split_l,
+    float* d_split_o,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    int sliding_window,
+    cudaStream_t stream);
+
 void launch_mg_attn_gated_batch(
     const __nv_bfloat16* q,
     const __nv_bfloat16* gate,
@@ -191,6 +209,14 @@ void launch_mg_argmax_f32(
     const float* logits,
     int B,
     int V,
+    int32_t* d_out_ids,
+    cudaStream_t stream);
+
+void launch_mg_argmax_f32_t1_par2(
+    const float* logits,
+    int V,
+    float* d_part_v,
+    int32_t* d_part_i,
     int32_t* d_out_ids,
     cudaStream_t stream);
 

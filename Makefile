@@ -321,6 +321,12 @@ tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_c
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_dflash2_cuda $(LDFLAGS)
 
+tests/test_muse_glimmer_t1_c10_u2_maxslots1_model_ab: tests/test_muse_glimmer_t1_c10_u2_maxslots1_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_t1_c10_u2_maxslots1_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_muse_glimmer_t1_c10_u2_maxslots1_model_ab $(LDFLAGS)
+
+tests/test_muse_glimmer_t1_argmax2_ab: tests/test_muse_glimmer_t1_argmax2_ab.cu src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/kernels.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -Xptxas=-v tests/test_muse_glimmer_t1_argmax2_ab.cu src/models/muse_glimmer/cuda/kernels.cu -o tests/test_muse_glimmer_t1_argmax2_ab $(LDFLAGS)
+
 tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/cuda/ds_slot_state_io.cuh src/dspark_sampled_chain.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/csa2_indexer_tile.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
 
@@ -418,7 +424,7 @@ test-spec20b: tests/test_spec20b_zerosync_avx2
 	./tests/test_spec20b_zerosync_avx2
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_muse_glimmer_t1_c10_u2_maxslots1_model_ab tests/test_muse_glimmer_t1_argmax2_ab tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
 endif
 endif
 
