@@ -1442,6 +1442,61 @@ static void test_server_chat_tool_choice_none_drops_tool_calls() {
     fx.model->set_script({fx.tok->eos_id});
 }
 
+static void test_server_chat_malformed_utf8_response() {
+    auto& fx = cov::server_fixture();
+    const auto& tok = *fx.tok;
+    const int port = cov::chat_port();
+    std::vector<int32_t> script = {};
+    auto append = [&](const std::string& text) {
+        auto ids = cov::byte_ids(tok, text);
+        script.insert(script.end(), ids.begin(), ids.end());
+    };
+    // Two malformed fragments separated by reasoning must not become a valid é.
+    append("\xC3");
+    script.push_back(tok.thinking_id);
+    append("why\xFF?");
+    script.push_back(tok.thinking_end_id);
+    append("\xA9" "caf\xC3\xA9\x80!");
+    script.push_back(fx.tool_open);
+    append("{\"name\":\"f\",\"arguments\":{\"x\":\"\xFF\"}}");
+    script.push_back(fx.tool_close);
+    script.push_back(tok.eos_id);
+    fx.model->set_script(script);
+
+    // The permissive JSON parser alone would accept invalid bytes in strings.
+    const std::string reasoning = "why\xEF\xBF\xBD?";
+    const std::string content = "\xEF\xBF\xBD\xEF\xBF\xBD" "caf\xC3\xA9\xEF\xBF\xBD!";
+    const std::string args = "{\"x\":\"\xEF\xBF\xBD\"}";
+    auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("tool", "\"max_tokens\":128"));
+    EXPECT_EQ(r.status, 200);
+    EXPECT_EQ(ink::HttpServerBase::sanitize_utf8_for_json(r.body), r.body);
+    auto body = json::parse(r.body);
+    const auto& msg = body["choices"].arr.at(0)["message"];
+    EXPECT_EQ(msg["reasoning"].as_str(), reasoning);
+    EXPECT_EQ(msg["reasoning_content"].as_str(), reasoning);
+    EXPECT_EQ(msg["content"].as_str(), content);
+    EXPECT_EQ(msg["tool_calls"].arr.at(0)["function"]["arguments"].as_str(), args);
+    EXPECT_EQ(body["usage"]["completion_tokens"].as_int(-1), (int)script.size());
+
+    auto stream = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("tool", "\"max_tokens\":128,\"stream\":true"));
+    EXPECT_EQ(stream.status, 200);
+    EXPECT_EQ(ink::HttpServerBase::sanitize_utf8_for_json(stream.body), stream.body);
+    std::string thoughts, text, arguments;
+    bool done = false;
+    for (const auto& frame : cov::sse_frames(stream.body, &done)) {
+        const auto& delta = frame["choices"].arr.at(0)["delta"];
+        if (delta.contains("reasoning")) thoughts += delta["reasoning"].as_str();
+        if (delta.contains("content")) text += delta["content"].as_str();
+        if (delta.contains("tool_calls"))
+            arguments += delta["tool_calls"].arr.at(0)["function"]["arguments"].as_str();
+    }
+    EXPECT_TRUE(done);
+    EXPECT_EQ(thoughts, reasoning);
+    EXPECT_EQ(text, content);
+    EXPECT_EQ(arguments, args);
+}
+
 static void test_server_chat_length_utf8_flush_and_unterminated_tool() {
     auto& fx = cov::server_fixture();
     const auto& tok = *fx.tok;
@@ -1463,15 +1518,14 @@ static void test_server_chat_length_utf8_flush_and_unterminated_tool() {
     EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str(), std::string("{\"x\":1}"));
     EXPECT_TRUE(!c0["message"].contains("reasoning"));
 
-    // A dangling UTF-8 lead byte is never silently dropped: at the stop token and when cut by max_tokens,
-    // the pending bytes are flushed as they are (the client sees the same bytes the model produced).
+    // Flush a dangling lead byte as U+FFFD on both stop and length termination.
     std::vector<int32_t> s2 = cov::byte_ids(tok, "ok\xC3");
     s2.push_back(tok.eos_id);
     fx.model->set_script(s2);
     auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("x", "\"max_tokens\":50"));
     auto j2 = json::parse(r2.body);
     EXPECT_EQ(j2["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
-    EXPECT_EQ(j2["choices"].arr.at(0)["message"]["content"].as_str(), std::string("ok\xC3"));
+    EXPECT_EQ(j2["choices"].arr.at(0)["message"]["content"].as_str(), std::string("ok\xEF\xBF\xBD"));
     auto r3 = cov::http_req(port, "POST", "/v1/chat/completions",
                             cov::chat_body("x", "\"max_tokens\":3,\"stream\":true"));
     bool done = false;
@@ -1484,7 +1538,7 @@ static void test_server_chat_length_utf8_flush_and_unterminated_tool() {
         const auto& d = f["choices"].arr.at(0)["delta"];
         if (d.contains("content")) streamed += d["content"].as_str();
     }
-    EXPECT_EQ(streamed, std::string("ok\xC3"));
+    EXPECT_EQ(streamed, std::string("ok\xEF\xBF\xBD"));
 
     // A thinking block left open at the stop token: everything is reasoning, content is empty.
     std::vector<int32_t> s4 = {tok.thinking_id};
