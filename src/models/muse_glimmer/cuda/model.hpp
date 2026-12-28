@@ -121,6 +121,12 @@ struct MuseGlimmerVisionStateCuda {
     std::vector<MuseGlimmerVisionCacheEntryCuda> cache;
 };
 
+enum class MgBatchAttnMode : int {
+    Native = 0,
+    Gqa4 = 1,
+    Gqa8S4 = 2,
+};
+
 class MuseGlimmerModel : public ModelBackend {
 public:
     MuseGlimmerConfig cfg;
@@ -148,6 +154,10 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
+    MgBatchAttnMode batch_attn_mode = MgBatchAttnMode::Native;
+    int batch_attn_min_b = 2;
+    uint64_t batch_attn_opt_launches = 0;
+    uint64_t batch_attn_opt_graph_replays = 0;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
@@ -201,6 +211,9 @@ public:
     __nv_bfloat16* d_dequant_scratch = nullptr;
     float* d_logits_f32 = nullptr;
     float* d_tc_splitk_scratch = nullptr;
+    float* d_batch_split_m = nullptr;
+    float* d_batch_split_l = nullptr;
+    float* d_batch_split_o = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
     SampledRowSummary* h_sampled_sums_pin = nullptr;
@@ -233,6 +246,8 @@ public:
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_logits_graphs;
+    std::vector<uint8_t> batch_decode_graphs_opt_attn;
+    std::vector<uint8_t> batch_decode_logits_graphs_opt_attn;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_logits_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;

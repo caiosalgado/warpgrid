@@ -348,6 +348,12 @@ tests/test_hy4_flash_model_cuda: tests/test_hy4_flash_model_cuda.cu tests/hy4_cu
 tests/test_hy4_flash_vision_cuda: tests/test_hy4_flash_vision_cuda.cu $(HY4_FLASH_CUDA_HDRS) tests/hy4_cuda_test_util.hpp tests/hy4_fitq2_fixture.hpp tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/models/hy4_flash/cuda/vision_kernels.cuh src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/cuda/quant_skeleton.cuh src/models/hy4_flash/vision.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/fitq2_layout.hpp src/vision_preprocess.hpp src/fitq2_format.hpp src/fitq2_loader.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_hy4_flash_vision_cuda.cu -o tests/test_hy4_flash_vision_cuda $(LDFLAGS)
 
+tests/test_muse_glimmer_batch_attn_edges: tests/test_muse_glimmer_batch_attn_edges.cu src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/kernels.cuh src/cuda/kernel_primitives.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_batch_attn_edges.cu src/models/muse_glimmer/cuda/kernels.cu -o tests/test_muse_glimmer_batch_attn_edges $(LDFLAGS)
+
+tests/test_muse_glimmer_batch_attn_model_ab: tests/test_muse_glimmer_batch_attn_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_batch_attn_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_muse_glimmer_batch_attn_model_ab $(LDFLAGS)
+
 tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh src/cuda/exl3_moe_det.hpp $(NEMOCHONK_CUDA_HDRS) src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/dflash2/config.hpp src/models/nemochonk/config.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
@@ -418,7 +424,7 @@ test-spec20b: tests/test_spec20b_zerosync_avx2
 	./tests/test_spec20b_zerosync_avx2
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_muse_glimmer_batch_attn_edges tests/test_muse_glimmer_batch_attn_model_ab tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
 endif
 endif
 
