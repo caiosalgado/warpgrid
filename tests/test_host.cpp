@@ -18838,6 +18838,8 @@ int main(int argc, char** argv) {
     run_test("dory2_loop_conditioning_seam_and_state_update", test_dory2_loop_conditioning_seam_and_state_update);
     run_test("dory2_mxfp8_and_nvfp4_dequant_parity", test_dory2_mxfp8_and_nvfp4_dequant_parity);
     run_test("dory2_http_num_loops_parsing_and_validation", test_dory2_http_num_loops_parsing_and_validation);
+    run_test("dory2_self_spec_checkpoint_rollback_ref", test_dory2_self_spec_checkpoint_rollback_ref);
+    run_test("dory2_prefix_cache_resume_self_spec", test_dory2_prefix_cache_resume_self_spec);
     run_test("hy4_flash_config_parsing_int4_and_fitq2", test_hy4_flash_config_parsing_int4_and_fitq2);
     run_test("hy4_flash_ihc_pre_post_head", test_hy4_flash_ihc_pre_post_head);
     run_test("hy4_flash_indexpool_gated_pooling", test_hy4_flash_indexpool_gated_pooling);
