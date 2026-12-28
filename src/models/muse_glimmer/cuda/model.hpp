@@ -158,6 +158,7 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
+    bool prefill_attn_legacy = false;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;

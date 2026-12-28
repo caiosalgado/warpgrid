@@ -381,6 +381,9 @@ tests/test_spec15a_l2_tc_moe: tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/
 test-spec15a: tests/test_spec15a_l2_tc_moe
 	./tests/test_spec15a_l2_tc_moe
 
+tests/test_muse_glimmer_prefill_profile: tests/test_muse_glimmer_prefill_profile.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_prefill_profile.cu $(MUSE_GLIMMER_CUDA_SRCS) $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_muse_glimmer_prefill_profile $(LDFLAGS)
+
 tests/test_spec16_cuda: tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec16_cuda $(LDFLAGS)
 

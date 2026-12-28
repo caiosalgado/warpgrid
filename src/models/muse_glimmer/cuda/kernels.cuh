@@ -136,7 +136,8 @@ void launch_mg_attn_gated(
     int HD,
     int kv_cap,
     int sliding_window,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool prefill_attn_legacy = false);
 
 void launch_mg_attn_gated_batch(
     const __nv_bfloat16* q,

@@ -339,6 +339,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_QKVG_MIN_B"); ev) {
         decode_lt_qkvg_min_b = std::atoi(ev);
     }
+    prefill_attn_legacy = false;
+    if (const char* ev = std::getenv("WARPGRID_MG_PREFILL_ATTN_LEGACY"); ev && std::atoi(ev) != 0) {
+        prefill_attn_legacy = true;
+    }
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
     MG_CHECK_CUBLAS(cublasCreate(&cublas));
@@ -1682,13 +1686,13 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     launch_mg_attn_gated(
                         d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                         d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-                        lw.is_sliding ? cfg.sliding_window : 0, stream);
+                        lw.is_sliding ? cfg.sliding_window : 0, stream, prefill_attn_legacy);
                 }
             } else {
                 launch_mg_attn_gated(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                     d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-                    lw.is_sliding ? cfg.sliding_window : 0, stream);
+                    lw.is_sliding ? cfg.sliding_window : 0, stream, prefill_attn_legacy);
             }
         });
 
