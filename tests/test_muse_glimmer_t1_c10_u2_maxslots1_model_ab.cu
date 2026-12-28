@@ -241,6 +241,10 @@ ArmResult run_pos_maxslots1(
 
         int cur_pos = p;
         // Exercise both capture sites on fresh models before cross-API replay.
+        // Native argmax never writes the parallel stage's partial IDs.
+        int32_t partial_ids[256];
+        if (expect_on && scratch_present)
+            CHECK_CUDA(cudaMemsetAsync(model->d_t1_argmax_idx, 0xff, sizeof(partial_ids), model->stream));
         if (greedy_first) {
             cd.first_id = model->forward_and_greedy(&tokens[cur_pos], 1, cur_pos, 0);
         } else {
@@ -252,6 +256,18 @@ ArmResult run_pos_maxslots1(
         if (expect_on) ++expected_replays;
         ++cur_pos;
 
+        if (expect_on && scratch_present) {
+            CHECK_CUDA(cudaMemcpyAsync(partial_ids, model->d_t1_argmax_idx, sizeof(partial_ids),
+                                       cudaMemcpyDeviceToHost, model->stream));
+            CHECK_CUDA(cudaStreamSynchronize(model->stream));
+            for (int32_t id : partial_ids) {
+                if (id < 0 || id >= model->cfg.vocab_size) {
+                    fprintf(stderr, "FAIL: parallel argmax partial ID invalid arm=%s p=%d\n", arm_name, p);
+                    ++failures;
+                    break;
+                }
+            }
+        }
         const bool g_ok = (model->decode_graphs[0] != nullptr) &&
                           (model->decode_graphs_t1_s8[0] == (expect_on ? 1u : 0u));
         if (!g_ok) {
