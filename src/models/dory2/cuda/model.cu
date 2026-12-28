@@ -264,6 +264,10 @@ struct Dory2Model::Impl {
     std::vector<CudaSnapshot> snapshots;
     size_t conv_state_bytes = 0;
     size_t ssm_state_bytes = 0;
+    size_t kv_bytes_total = 0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = false;
 
     std::vector<__nv_bfloat16*> draft_backup_conv;
     std::vector<float*> draft_backup_ssm;
@@ -552,6 +556,15 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     cuda_check(cudaStreamCreate(&impl->stream), "cudaStreamCreate");
     cublas_check(cublasCreate(&impl->cublas), "cublasCreate");
     cublas_check(cublasSetStream(impl->cublas, impl->stream), "cublasSetStream");
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            impl->gpu_name = prop.name;
+            impl->vram_total_mib = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0);
+            impl->unified_memory = (prop.integrated != 0);
+        }
+    }
 
     SafetensorsFile loader;
     loader.open_dir(model_path);
@@ -714,6 +727,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     if (kv_fp8) {
         const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
         const size_t pool_scale_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * sizeof(float);
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * (pool_kv_bytes + pool_scale_bytes);
         impl->k_pool_fp8.resize(static_cast<size_t>(n_attn_c));
         impl->v_pool_fp8.resize(static_cast<size_t>(n_attn_c));
         impl->k_scale_pool.resize(static_cast<size_t>(n_attn_c));
@@ -726,6 +740,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
     } else {
         const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * pool_kv_bytes;
         impl->k_pool.resize(static_cast<size_t>(n_attn_c));
         impl->v_pool.resize(static_cast<size_t>(n_attn_c));
         for (int c = 0; c < n_attn_c; ++c) {
@@ -812,6 +827,14 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
             max_slots, max_seq_len,
             cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16",
             self_spec ? "on" : "off");
+}
+
+void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    if (!impl) return;
+    cfg.fill_runtime_profile(
+        p, impl->kv_bytes_total, model_load_s,
+        impl->gpu_name, impl->vram_total_mib, impl->unified_memory,
+        num_snapshots, impl->kv_fp8);
 }
 
 void Dory2Model::reset_cache(int slot_id) {
