@@ -159,7 +159,6 @@ public:
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
     bool use_coal256_pipe = false;
-    bool use_down_sk4 = false;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;

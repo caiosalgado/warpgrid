@@ -4819,8 +4819,7 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int K,
     cudaStream_t stream,
     float* splitk_buf,
-    bool use_pipe,
-    bool down_sk4) {
+    bool use_pipe) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if ((K & 127) != 0) {
         launch_mg_nvfp4_gemv(x, w_fp4, w_sc, global_scale, y, M, N, K, stream);
@@ -4830,22 +4829,6 @@ void launch_mg_nvfp4_bf16_tc_gemm(
         if ((K & 255) == 0) {
             constexpr int BN_WARPS = 6;
             constexpr int BN = BN_WARPS * 8;
-            if (down_sk4 && splitk_buf && N <= 8192 && K >= 16384) {
-                constexpr int SK = 4;
-                dim3 grid((N + BN - 1) / BN, SK);
-                if (use_pipe) {
-                    mg_nvfp4_bf16_tc_gemm_coal256_pipe_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
-                        x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
-                } else {
-                    mg_nvfp4_bf16_tc_gemm_coal256_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
-                        x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
-                }
-                const int mn = M * N;
-                const int pairs = (mn + 1) >> 1;
-                mg_nvfp4_tc_splitk_reduce_kernel<SK><<<(pairs + 255) / 256, 256, 0, stream>>>(
-                    splitk_buf, y, global_scale * 16.0f, mn);
-                return;
-            }
             if (splitk_buf && N <= 8192 && K >= 4096) {
                 constexpr int SK = 2;
                 dim3 grid((N + BN - 1) / BN, SK);

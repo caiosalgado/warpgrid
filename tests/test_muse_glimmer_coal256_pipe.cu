@@ -96,7 +96,7 @@ int main() {
     const int kMs[] = {2, 4, 8, 12, 16};
 
     float* d_sk = nullptr;
-    CHECK_CUDA(cudaMalloc(&d_sk, sizeof(float) * 4u * 16u * 8192u));
+    CHECK_CUDA(cudaMalloc(&d_sk, sizeof(float) * 2u * 16u * 8192u));
 
     // =========================================================================
     // 1. bf16_tc_gemm_coal256: o_proj (N=6656, K=4096) & tail N=300 (K=4096)
@@ -129,8 +129,8 @@ int main() {
             for (int M : kMs) {
                 std::vector<__nv_bfloat16> y0((size_t)M * N), y1((size_t)M * N);
                 // SK=1
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y0, M, N, K, stream, nullptr, false, false);
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y1, M, N, K, stream, nullptr, true, false);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y0, M, N, K, stream, nullptr, false);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y1, M, N, K, stream, nullptr, true);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
                 CHECK_CUDA(cudaMemcpy(y0.data(), d_y0, y0.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(y1.data(), d_y1, y1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -140,8 +140,8 @@ int main() {
                 if (e1.nonfinite || e1.bit_diffs != 0) ++failures;
 
                 // SK=2
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y0, M, N, K, stream, d_sk, false, false);
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y1, M, N, K, stream, d_sk, true, false);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y0, M, N, K, stream, d_sk, false);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.02f, d_y1, M, N, K, stream, d_sk, true);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
                 CHECK_CUDA(cudaMemcpy(y0.data(), d_y0, y0.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(y1.data(), d_y1, y1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -156,7 +156,7 @@ int main() {
 
     // =========================================================================
     // 2. bf16_tc_gemm_coal256: down_proj (N=6656, K=19968) & df2_fc (N=6656, K=33280)
-    //    Verify 0 bit_diff for pipe vs base on SK=2 & SK=4, and measure SK=4 vs SK=2.
+    //    Verify 0 bit_diff for pipe vs base on SK=2 across M.
     // =========================================================================
     {
         struct LongKShape { const char* name; int N; int K; };
@@ -171,13 +171,11 @@ int main() {
             std::vector<uint8_t> h_fp4((size_t)N * (K / 2)), h_sc((size_t)N * (K / 16));
             fill_nvfp4_weights(h_fp4, h_sc, 2002u + (uint32_t)K);
 
-            __nv_bfloat16 *d_x = nullptr, *d_y_sk2 = nullptr, *d_y_sk2p = nullptr, *d_y_sk4 = nullptr, *d_y_sk4p = nullptr;
+            __nv_bfloat16 *d_x = nullptr, *d_y_sk2 = nullptr, *d_y_sk2p = nullptr;
             uint8_t *d_fp4 = nullptr, *d_sc = nullptr;
             CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
             CHECK_CUDA(cudaMalloc(&d_y_sk2, 16u * (size_t)N * sizeof(__nv_bfloat16)));
             CHECK_CUDA(cudaMalloc(&d_y_sk2p, 16u * (size_t)N * sizeof(__nv_bfloat16)));
-            CHECK_CUDA(cudaMalloc(&d_y_sk4, 16u * (size_t)N * sizeof(__nv_bfloat16)));
-            CHECK_CUDA(cudaMalloc(&d_y_sk4p, 16u * (size_t)N * sizeof(__nv_bfloat16)));
             CHECK_CUDA(cudaMalloc(&d_fp4, h_fp4.size()));
             CHECK_CUDA(cudaMalloc(&d_sc, h_sc.size()));
             CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -185,29 +183,22 @@ int main() {
             CHECK_CUDA(cudaMemcpy(d_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
 
             for (int M : kMs) {
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk2, M, N, K, stream, d_sk, false, false);
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk2p, M, N, K, stream, d_sk, true, false);
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk4, M, N, K, stream, d_sk, false, true);
-                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk4p, M, N, K, stream, d_sk, true, true);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk2, M, N, K, stream, d_sk, false);
+                ink::launch_mg_nvfp4_bf16_tc_gemm(d_x, d_fp4, d_sc, 0.01f, d_y_sk2p, M, N, K, stream, d_sk, true);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
 
-                std::vector<__nv_bfloat16> y_sk2((size_t)M * N), y_sk2p((size_t)M * N), y_sk4((size_t)M * N), y_sk4p((size_t)M * N);
+                std::vector<__nv_bfloat16> y_sk2((size_t)M * N), y_sk2p((size_t)M * N);
                 CHECK_CUDA(cudaMemcpy(y_sk2.data(), d_y_sk2, y_sk2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(y_sk2p.data(), d_y_sk2p, y_sk2p.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-                CHECK_CUDA(cudaMemcpy(y_sk4.data(), d_y_sk4, y_sk4.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-                CHECK_CUDA(cudaMemcpy(y_sk4p.data(), d_y_sk4p, y_sk4p.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
 
                 const ErrStats e2 = compare_bf16(y_sk2, y_sk2p);
-                const ErrStats e4 = compare_bf16(y_sk4, y_sk4p);
-                const ErrStats e24 = compare_bf16(y_sk2, y_sk4);
-                printf("[gemm %-9s M=%2d N=%4d K=%5d] SK2_pipe_bitdiff=%d SK4_pipe_bitdiff=%d | SK4_vs_SK2 bitdiff=%d/%zu max=%.6f rmse=%.6f\n",
-                       sh.name, M, N, K, e2.bit_diffs, e4.bit_diffs, e24.bit_diffs, y_sk2.size(), e24.max_abs, e24.rmse);
-                if (e2.nonfinite || e2.bit_diffs != 0 || e4.nonfinite || e4.bit_diffs != 0 ||
-                    e24.nonfinite || e24.max_abs > 0.05 || e24.rmse > 0.005) {
+                printf("[gemm %-9s SK=2 M=%2d N=%4d K=%5d] bit_diff=%d max=%.6f nonfin=%d\n",
+                       sh.name, M, N, K, e2.bit_diffs, e2.max_abs, e2.nonfinite);
+                if (e2.nonfinite || e2.bit_diffs != 0) {
                     ++failures;
                 }
             }
-            cudaFree(d_x); cudaFree(d_y_sk2); cudaFree(d_y_sk2p); cudaFree(d_y_sk4); cudaFree(d_y_sk4p);
+            cudaFree(d_x); cudaFree(d_y_sk2); cudaFree(d_y_sk2p);
             cudaFree(d_fp4); cudaFree(d_sc);
         }
     }
@@ -419,7 +410,7 @@ int main() {
     cudaFree(d_sk);
     cudaStreamDestroy(stream);
     if (failures == 0) {
-        printf("\nPASS: test_muse_glimmer_coal256_pipe (all bit-exact pipe + SK4 parity checks passed)\n");
+        printf("\nPASS: test_muse_glimmer_coal256_pipe (all bit-exact coal256_pipe parity checks passed)\n");
         return 0;
     }
     fprintf(stderr, "\nFAIL: test_muse_glimmer_coal256_pipe (%d failures)\n", failures);

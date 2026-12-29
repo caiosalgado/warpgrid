@@ -64,7 +64,7 @@ void MuseGlimmerDFlash2::nvfp4_linear(
     if (M <= 16) {
         launch_mg_nvfp4_bf16_tc_gemm(
             X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
-            d_tc_splitk_scratch, use_coal256_pipe, use_down_sk4);
+            d_tc_splitk_scratch, use_coal256_pipe);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, st);
@@ -111,10 +111,6 @@ void MuseGlimmerDFlash2::load(
     use_coal256_pipe = false;
     if (const char* ev = std::getenv("WARPGRID_MG_COAL256_PIPE"); ev && ev[0] != '\0') {
         use_coal256_pipe = (std::atoi(ev) != 0);
-    }
-    use_down_sk4 = false;
-    if (const char* ev = std::getenv("WARPGRID_MG_DOWN_SK4"); ev && ev[0] != '\0') {
-        use_down_sk4 = (std::atoi(ev) != 0);
     }
 
     auto pre_cfg = DFlash2Config::load_from_dir(df2_dir, DFlash2Config::muse_glimmer_defaults());
@@ -315,13 +311,13 @@ void MuseGlimmerDFlash2::load(
     d_dequant_scratch = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(sizeof(__nv_bfloat16) * max_w_elems));
     d_mlp_act = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(sizeof(__nv_bfloat16) * (size_t)block_size * (size_t)inter_size));
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)block_size * (size_t)draft_vocab_size));
-    d_tc_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * 4u * 16u * 8192u));
+    d_tc_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * 2u * 16u * 8192u));
 
     MGDF_CHECK_CUDA(cudaStreamSynchronize(stream));
     loaded = true;
     fprintf(stderr,
-            "[warpgrid] MuseGlimmer DFlash2 CUDA loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1, coal256_pipe=%d, down_sk4=%d)\n",
-            num_layers, block_size, mask_id, draft_vocab_size, use_coal256_pipe ? 1 : 0, use_down_sk4 ? 1 : 0);
+            "[warpgrid] MuseGlimmer DFlash2 CUDA loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1, coal256_pipe=%d)\n",
+            num_layers, block_size, mask_id, draft_vocab_size, use_coal256_pipe ? 1 : 0);
 }
 
 void MuseGlimmerDFlash2::reset_slot(int slot_id) {

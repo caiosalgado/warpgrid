@@ -200,8 +200,7 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int K,
     cudaStream_t stream,
     float* splitk_buf = nullptr,
-    bool use_pipe = false,
-    bool down_sk4 = false);
+    bool use_pipe = false);
 
 void launch_mg_argmax_f32(
     const float* logits,
