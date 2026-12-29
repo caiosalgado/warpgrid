@@ -68,7 +68,8 @@ void launch_mg_nvfp4_gemv_qkvg(
     const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg, int Ng, __nv_bfloat16* yg,
     int M,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_pipe = false);
 
 void launch_mg_nvfp4_gate_up_swiglu(
     const __nv_bfloat16* x,
@@ -78,7 +79,8 @@ void launch_mg_nvfp4_gate_up_swiglu(
     int M,
     int inter,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_pipe = false);
 
 void launch_mg_swiglu(
     const __nv_bfloat16* gate,
@@ -175,7 +177,8 @@ void launch_mg_nvfp4_lm_head_softcap(
     int M,
     int V,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool use_pipe = false);
 
 void launch_mg_dequant_nvfp4_to_bf16(
     const uint8_t* w_fp4,
@@ -196,7 +199,9 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int N,
     int K,
     cudaStream_t stream,
-    float* splitk_buf = nullptr);
+    float* splitk_buf = nullptr,
+    bool use_pipe = false,
+    bool down_sk4 = false);
 
 void launch_mg_argmax_f32(
     const float* logits,

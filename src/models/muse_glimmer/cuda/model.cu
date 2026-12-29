@@ -339,6 +339,14 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_QKVG_MIN_B"); ev) {
         decode_lt_qkvg_min_b = std::atoi(ev);
     }
+    use_coal256_pipe = false;
+    if (const char* ev = std::getenv("WARPGRID_MG_COAL256_PIPE"); ev && ev[0] != '\0') {
+        use_coal256_pipe = (std::atoi(ev) != 0);
+    }
+    use_down_sk4 = false;
+    if (const char* ev = std::getenv("WARPGRID_MG_DOWN_SK4"); ev && ev[0] != '\0') {
+        use_down_sk4 = (std::atoi(ev) != 0);
+    }
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
     MG_CHECK_CUBLAS(cublasCreate(&cublas));
@@ -671,7 +679,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         h_dry_toks_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc(dry_buf_cap_ * sizeof(int32_t)));
         h_dry_vals_pinned = reinterpret_cast<float*>(host_pinned_alloc(dry_buf_cap_ * sizeof(float)));
     }
-    d_tc_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 2u * 16u * 8192u));
+    d_tc_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 4u * 16u * 8192u));
     attn_splitk.max_rows = std::max(kMgAttnSplitkMaxT, max_slots);
     attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
     attn_splitk.max_splits = kMgAttnMaxSplits;
@@ -789,13 +797,14 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 #endif
     fprintf(stderr,
             "[warpgrid] MuseGlimmer CUDA loaded on %s (tp=%d/%d, rdma=%s): %d layers (%d sliding/%d full), D=%d, I=%d, "
-            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, cuda_graph=%s, nvfp4_tc=%s\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, cuda_graph=%s, nvfp4_tc=%s, coal256_pipe=%d, down_sk4=%d\n",
             gpu_name_.c_str(), tp_rank, tp_size, rdma_on ? "ON" : "OFF",
             cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
             D, I, vis.loaded ? "on" : "off", (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
-            use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF");
+            use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF",
+            use_coal256_pipe ? 1 : 0, use_down_sk4 ? 1 : 0);
 }
 
 void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
@@ -1436,7 +1445,9 @@ void MuseGlimmerModel::linear_proj(
         return;
     }
     if (M <= 16) {
-        launch_mg_nvfp4_bf16_tc_gemm(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream, d_tc_splitk_scratch);
+        launch_mg_nvfp4_bf16_tc_gemm(
+            A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream,
+            d_tc_splitk_scratch, use_coal256_pipe, use_down_sk4);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, stream);
@@ -1615,7 +1626,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
                     lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
                     lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
-                    T, D, stream);
+                    T, D, stream, use_coal256_pipe);
             } else if (T >= 256 && !all_logits && use_nvfp4_tc_attn && lw.q_proj.sc_swiz &&
                        lw.k_proj.sc_swiz && lw.v_proj.sc_swiz && lw.gate_proj.sc_swiz) {
                 linear_proj_nvfp4_lt(T, d_norm, lw.q_proj, d_q, false);
@@ -1725,7 +1736,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_norm,
                     lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
                     lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
-                    d_mlp_act, T, I, D, stream);
+                    d_mlp_act, T, I, D, stream, use_coal256_pipe);
             } else if (use_mlp_nvfp4) {
                 linear_proj_nvfp4_lt(T, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);
                 linear_proj_nvfp4_lt(T, d_norm, lw.mlp_up_proj, d_mlp_up, true);
@@ -1806,7 +1817,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
             launch_mg_nvfp4_lm_head_softcap(
                 d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
                 cfg.output_multiplier, logit_softcap_,
-                d_logits_f32, M_logits, cfg.vocab_size, D, stream);
+                d_logits_f32, M_logits, cfg.vocab_size, D, stream, use_coal256_pipe);
         });
     }
 
@@ -2427,7 +2438,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
-                B, D, stream);
+                B, D, stream, use_coal256_pipe);
         }
 
         launch_mg_qk_norm_rope_kv_write_batch(
@@ -2470,7 +2481,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 d_norm,
                 lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
                 lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
-                d_mlp_act, B, I, D, stream);
+                d_mlp_act, B, I, D, stream, use_coal256_pipe);
             if (layer_lt_dn) {
                 linear_proj_nvfp4_lt(B, d_mlp_act, lw.mlp_down_proj, d_sub_out, false);
             } else {
@@ -2521,7 +2532,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         launch_mg_nvfp4_lm_head_softcap(
             d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
             cfg.output_multiplier, logit_softcap_,
-            d_logits_f32, B, cfg.vocab_size, D, stream);
+            d_logits_f32, B, cfg.vocab_size, D, stream, use_coal256_pipe);
     }
 }
 

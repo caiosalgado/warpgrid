@@ -63,6 +63,8 @@ public:
     int max_slots = 4;
     bool loaded = false;
     bool use_cuda_graph = true;
+    bool use_coal256_pipe = false;
+    bool use_down_sk4 = false;
 
     std::vector<int> target_layer_ids = {1, 13, 25, 37, 49};
 
