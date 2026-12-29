@@ -687,7 +687,7 @@ public:
                                               const std::string& text) {
         std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{"
-            + json::escape_str(field) + ":" + json::escape_str(text) + "},\"finish_reason\":null}]}";
+            + json::escape_str(field) + ":" + json::escape_str(sanitize_utf8_for_json(text)) + "},\"finish_reason\":null}]}";
         return "data: " + chunk_json + "\n\n";
     }
 
@@ -696,9 +696,21 @@ public:
         return send_all(fd, format_sse_delta_frame(served_name, field, text));
     }
 
+    // Tool arguments are already serialized JSON strings. Repair malformed bytes
+    // without parsing or reformatting their contents.
+    static void sanitize_chat_tool_call(json::Value& tc) {
+        if (!tc.contains("function")) return;
+        auto& fn = tc["function"];
+        for (const char* key : {"name", "arguments"}) {
+            if (fn.contains(key) && fn[key].is_string())
+                fn[key].str = sanitize_utf8_for_json(fn[key].str);
+        }
+    }
+
     static bool send_sse_tool_call(socket_t fd, const std::string& served_name,
                                    const json::Value& tc, size_t index) {
         json::Value delta_tc = tc;
+        sanitize_chat_tool_call(delta_tc);
         delta_tc["index"] = json::Value{json::Value::Number, false, static_cast<double>(index)};
         std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
@@ -724,7 +736,7 @@ public:
         tc_json += "\"arguments\":" + json::escape_str(args_delta) + "}}";
         std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
-            + tc_json + "]},\"finish_reason\":null}]}";
+            + sanitize_utf8_for_json(tc_json) + "]},\"finish_reason\":null}]}";
         return send_all(fd, "data: " + chunk_json + "\n\n");
     }
 
@@ -763,12 +775,13 @@ public:
                                                       int cached_tokens) {
         json::Value msg;
         msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
-        msg["content"] = json::Value{json::Value::String, false, 0, full_content};
+        msg["content"] = json::Value{json::Value::String, false, 0, sanitize_utf8_for_json(full_content)};
         if (!full_reasoning.empty()) {
-            msg["reasoning"] = json::Value{json::Value::String, false, 0, full_reasoning};
-            msg["reasoning_content"] = json::Value{json::Value::String, false, 0, full_reasoning};
+            msg["reasoning"] = json::Value{json::Value::String, false, 0, sanitize_utf8_for_json(full_reasoning)};
+            msg["reasoning_content"] = msg["reasoning"];
         }
         if (!tool_calls.empty()) {
+            for (auto& tc : tool_calls) sanitize_chat_tool_call(tc);
             msg["tool_calls"].type = json::Value::Array;
             msg["tool_calls"].arr = std::move(tool_calls);
         }
@@ -1783,7 +1796,8 @@ struct SseDeltaEmitter {
 
     bool flush_utf8(const std::string& field, std::string& pending, std::string& full_buf) {
         if (pending.empty()) return true;
-        full_buf += pending;
+        // A field boundary ends the sequence even if this field resumes later.
+        full_buf += HttpServerBase::sanitize_utf8_for_json(pending);
         bool ok = send_delta(field, pending);
         pending.clear();
         return ok;

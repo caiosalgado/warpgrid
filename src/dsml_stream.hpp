@@ -258,7 +258,8 @@ private:
                             emit_frag("\"");
                         } else {
                             cur_param_raw_ += chunk;
-                            if (!chunk.empty()) emit_frag(chunk);
+                            utf8_pending_ += chunk;
+                            emit_frag(utf8_pending_);
                             if (cur_param_raw_.find_first_not_of(" \t\r\n") == std::string::npos) {
                                 emit_frag("null");
                             }
@@ -281,7 +282,9 @@ private:
                                 if (!ready.empty()) emit_frag(escape_json_chars(ready));
                             } else {
                                 cur_param_raw_ += chunk;
-                                emit_frag(chunk);
+                                // Raw JSON parameters can also contain split UTF-8 strings.
+                                utf8_pending_ += chunk;
+                                emit_frag(take_complete_utf8(utf8_pending_));
                             }
                         }
                     }

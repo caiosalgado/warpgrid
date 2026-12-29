@@ -19160,6 +19160,7 @@ int main(int argc, char** argv) {
     run_test("test_server_http_routing_auth_and_dashboard", test_server_http_routing_auth_and_dashboard);
     run_test("test_server_dashboard_off_and_cors_header_injection", test_server_dashboard_off_and_cors_header_injection);
     run_test("test_server_chat_stream_parser_think_tools_utf8", test_server_chat_stream_parser_think_tools_utf8);
+    run_test("test_server_chat_malformed_utf8_response", test_server_chat_malformed_utf8_response);
     run_test("test_server_chat_length_utf8_flush_and_unterminated_tool", test_server_chat_length_utf8_flush_and_unterminated_tool);
     run_test("test_server_chat_tool_choice_none_drops_tool_calls", test_server_chat_tool_choice_none_drops_tool_calls);
     run_test("test_server_hy4_short_answers_skip_thinking", test_server_hy4_short_answers_skip_thinking);
@@ -19446,6 +19447,7 @@ int main(int argc, char** argv) {
                 size_t n_frags = 0;
                 for (const auto& e : evs) {
                     if (e.kind == "args" && e.idx == i) {
+                        EXPECT_EQ(ink::HttpServerBase::sanitize_utf8_for_json(e.text), e.text);
                         reasm += e.text;
                         ++n_frags;
                     }
@@ -19462,9 +19464,9 @@ int main(int argc, char** argv) {
             "<｜DSML｜ parameter name=\"count\" string=\"false\">42</｜DSML｜ parameter>\n"
             "<｜DSML｜ parameter name=\"ok\" string=\"false\">true</｜DSML｜ parameter>\n"
             "<｜DSML｜ parameter name=\"arr\" string=\"false\">[1,2,3]</｜DSML｜ parameter>\n"
-            "<｜DSML｜ parameter name=\"obj\" string=\"false\">{\"k\":\"v\"}</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"obj\" string=\"false\">{\"k\":\"café\"}</｜DSML｜ parameter>\n"
             "</｜DSML｜ invoke>\n";
-        std::string e1 = "{\"path\":\"a/b\\\"c\\\\d.txt\",\"content\":\"line1\\nline2\\t<x> café\",\"count\":42,\"ok\":true,\"arr\":[1,2,3],\"obj\":{\"k\":\"v\"}}";
+        std::string e1 = "{\"path\":\"a/b\\\"c\\\\d.txt\",\"content\":\"line1\\nline2\\t<x> café\",\"count\":42,\"ok\":true,\"arr\":[1,2,3],\"obj\":{\"k\":\"café\"}}";
         run_case(c1, 1, {"write_file"}, {{"write_file", e1}}, 20);
         run_case(c1, 7, {"write_file"}, {{"write_file", e1}}, 20);
         run_case(c1, 9999, {"write_file"}, {{"write_file", e1}}, 1);
