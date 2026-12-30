@@ -91,6 +91,7 @@ public:
     size_t tc_splitk_scratch_floats = 0;
     __half* d_a_half_scaled = nullptr;
     __half* d_mlp_half_scaled = nullptr;
+    int max_a_half_k_ = 0;
 
     ~MuseGlimmerDFlash2() = default;
 

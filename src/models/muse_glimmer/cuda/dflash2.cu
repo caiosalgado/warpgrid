@@ -61,7 +61,8 @@ void MuseGlimmerDFlash2::nvfp4_linear(
     const __half* pre_scaled_x) {
     if (M == 1 && use_fast_commit && W.K > 20480 && (W.K & 255) == 0) {
         const __half* x_half = nullptr;
-        const bool v2 = use_coal256_v2 && (pre_scaled_x != nullptr || d_a_half_scaled != nullptr);
+        const bool v2 = use_coal256_v2 &&
+                        (pre_scaled_x != nullptr || (d_a_half_scaled != nullptr && W.K <= max_a_half_k_));
         if (v2) {
             x_half = pre_scaled_x ? pre_scaled_x : d_a_half_scaled;
             if (!pre_scaled_x) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, W.K, st);
@@ -78,7 +79,7 @@ void MuseGlimmerDFlash2::nvfp4_linear(
     if (M <= 16) {
         const __half* x_half = nullptr;
         const bool v2 = use_coal256_v2 && ((W.K & 255) == 0) &&
-                        (pre_scaled_x != nullptr || d_a_half_scaled != nullptr);
+                        (pre_scaled_x != nullptr || (d_a_half_scaled != nullptr && W.K <= max_a_half_k_));
         if (v2) {
             x_half = pre_scaled_x ? pre_scaled_x : d_a_half_scaled;
             if (!pre_scaled_x) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, W.K, st);
@@ -402,10 +403,12 @@ void MuseGlimmerDFlash2::load(
         const size_t max_sk_n = (size_t)std::max(8192, std::max(D, q_dim_alloc + 2 * kv_dim_alloc));
         tc_splitk_scratch_floats = 4u * 16u * max_sk_n;
         const size_t max_a_k = (size_t)std::max(n_taps * D, std::max(D, q_dim_alloc));
+        max_a_half_k_ = (int)max_a_k;
         d_a_half_scaled = reinterpret_cast<__half*>(engine.gpu_alloc(sizeof(__half) * 16u * max_a_k));
         d_mlp_half_scaled = reinterpret_cast<__half*>(engine.gpu_alloc(sizeof(__half) * 16u * (size_t)inter_size));
     } else {
         tc_splitk_scratch_floats = 2u * 16u * 8192u;
+        max_a_half_k_ = 0;
         d_a_half_scaled = nullptr;
         d_mlp_half_scaled = nullptr;
     }

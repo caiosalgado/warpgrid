@@ -806,8 +806,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                     1.0 / std::pow((double)cfg.rope_theta, (double)(2 * d) / (double)cfg.head_dim));
             }
             d_rope_inv_freq = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)half));
-            MG_CHECK_CUDA(cudaMemcpyAsync(
-                d_rope_inv_freq, h_inv.data(), sizeof(float) * (size_t)half, cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpy(
+                d_rope_inv_freq, h_inv.data(), sizeof(float) * (size_t)half, cudaMemcpyHostToDevice));
             rope_inv_freq_theta_ = cfg.rope_theta;
         }
         const size_t lm_blocks_v = (size_t)((cfg.vocab_size + 47) / 48);

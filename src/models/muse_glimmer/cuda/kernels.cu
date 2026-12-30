@@ -2830,17 +2830,24 @@ __global__ void mg_nvfp4_bf16_tc_gemm_coal256_kernel(
     const int gn0 = n0 + wid * 8 + tid_g * 2;
     if constexpr (SPLIT_K == 1) {
         const float out_scale = global_scale * kInvXScale;
-        if (group < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
-        } else if (group < M && gn0 < N) {
-            C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+        const bool even_n = ((N & 1) == 0);
+        if (group < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)group * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[1] * out_scale);
+            }
         }
-        if (group + 8 < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
-        } else if (group + 8 < M && gn0 < N) {
-            C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+        if (group + 8 < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[3] * out_scale);
+            }
         }
     } else {
         float* out_sk = C_part + (size_t)sk * (size_t)M * (size_t)N;
@@ -3410,17 +3417,24 @@ __global__ void mg_nvfp4_bf16_tc_gemm_coal256_pipe_kernel(
     const int gn0 = n0 + wid * 8 + tid_g * 2;
     if constexpr (SPLIT_K == 1) {
         const float out_scale = global_scale * kInvXScale;
-        if (group < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
-        } else if (group < M && gn0 < N) {
-            C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+        const bool even_n = ((N & 1) == 0);
+        if (group < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)group * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[1] * out_scale);
+            }
         }
-        if (group + 8 < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
-        } else if (group + 8 < M && gn0 < N) {
-            C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+        if (group + 8 < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[3] * out_scale);
+            }
         }
     } else {
         float* out_sk = C_part + (size_t)sk * (size_t)M * (size_t)N;
@@ -4074,17 +4088,24 @@ __global__ void mg_nvfp4_bf16_tc_gemm_coal256_v2_kernel(
 
     if constexpr (SPLIT_K == 1) {
         const float out_scale = global_scale * kInvXScale;
-        if (group < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
-        } else if (group < M && gn0 < N) {
-            C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+        const bool even_n = ((N & 1) == 0);
+        if (group < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)group * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[1] * out_scale);
+            }
         }
-        if (group + 8 < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
-        } else if (group + 8 < M && gn0 < N) {
-            C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+        if (group + 8 < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[3] * out_scale);
+            }
         }
     } else {
         float* out_sk = C_part + (size_t)sk * (size_t)M * (size_t)N;
@@ -4272,17 +4293,24 @@ __global__ void mg_nvfp4_qkvg_tc_coal256_v2_kernel(
 
     if constexpr (SPLIT_K == 1) {
         const float out_scale = global_scale * kInvXScale;
-        if (group < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
-        } else if (group < M && gn0 < N) {
-            C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+        const bool even_n = ((N & 1) == 0);
+        if (group < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)group * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[0] * out_scale, acc[1] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)group * (size_t)N + (size_t)gn0] = mg_f2bf(acc[0] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)group * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[1] * out_scale);
+            }
         }
-        if (group + 8 < M && gn0 + 1 < N) {
-            *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
-                mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
-        } else if (group + 8 < M && gn0 < N) {
-            C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+        if (group + 8 < M) {
+            if (gn0 + 1 < N && even_n) {
+                *reinterpret_cast<uint32_t*>(C + (size_t)(group + 8) * (size_t)N + (size_t)gn0) =
+                    mg_pack_bf16x2(acc[2] * out_scale, acc[3] * out_scale);
+            } else {
+                if (gn0 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)gn0] = mg_f2bf(acc[2] * out_scale);
+                if (gn0 + 1 < N) C[(size_t)(group + 8) * (size_t)N + (size_t)(gn0 + 1)] = mg_f2bf(acc[3] * out_scale);
+            }
         }
     } else {
         float* out_sk = C_part_base + (size_t)sk * (size_t)M * (size_t)N;

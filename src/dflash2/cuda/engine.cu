@@ -389,7 +389,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
             h_inv[(size_t)d] = static_cast<float>(std::pow((double)cfg.rope_theta, -2.0 * (double)d / (double)cfg.head_dim));
         }
         d_rope_inv_freq = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)half));
-        DF2_CHECK_CUDA(cudaMemcpyAsync(d_rope_inv_freq, h_inv.data(), sizeof(float) * (size_t)half, cudaMemcpyHostToDevice, stream));
+        DF2_CHECK_CUDA(cudaMemcpy(d_rope_inv_freq, h_inv.data(), sizeof(float) * (size_t)half, cudaMemcpyHostToDevice));
     }
     swa_window = dflash2_server_swa_window(cfg);
     DF2_CHECK_CUDA(cudaStreamSynchronize(stream));
