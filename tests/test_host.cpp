@@ -48405,6 +48405,129 @@ int main(int argc, char** argv) {
         toks[2][100] = -1;
         EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 4, 1024, 0), 0);
     });
+    run_test("muse_glimmer_prefill_cpu_topk64_parity_and_guards", []() {
+        // Flag parser strictness (opt-in OFF by default).
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled(nullptr));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled(""));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("0"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("2"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("11"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("true"));
+        EXPECT_TRUE(ink::mg_cpu_topk64_enabled("1"));
+
+        // Model/runtime gate (single-GPU non-PP CUDA Muse only).
+        constexpr int V = 202048;
+        for (int slots : {1, 16, 64}) {
+            EXPECT_TRUE(ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V, false));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 2, false, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, true, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V - 1, V - 1, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V - 1, true));
+        }
+        EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(0, 1, false, V, V, true));
+
+        // Server compat trait isolates strictly to models providing supports_prefill_cpu_topk64().
+        struct OtherModelStub {};
+        struct MockCudaMuseStub {
+            bool flag = false;
+            bool supports_prefill_cpu_topk64() const { return flag; }
+        };
+        OtherModelStub other_m;
+        MockCudaMuseStub cuda_muse_m;
+        EXPECT_TRUE(!ink::supports_prefill_cpu_topk64_compat(other_m));
+        EXPECT_TRUE(!ink::supports_prefill_cpu_topk64_compat(cuda_muse_m));
+        cuda_muse_m.flag = true;
+        EXPECT_TRUE(ink::supports_prefill_cpu_topk64_compat(cuda_muse_m));
+        auto has_method = []<typename M>() constexpr {
+            return requires(const M& m) {
+                { m.supports_prefill_cpu_topk64() } -> std::convertible_to<bool>;
+            };
+        };
+        static_assert(!has_method.template operator()<OtherModelStub>());
+        static_assert(has_method.template operator()<MockCudaMuseStub>());
+#ifdef WARPGRID_METAL
+        static_assert(!has_method.template operator()<ink::MuseGlimmerModel>());
+#endif
+
+        // Distribution, token ID, and RNG state parity vs generic sample_token.
+        std::vector<float> logits(V);
+        for (int i = 0; i < V; ++i) logits[i] = -float(i) / 256.f;
+        std::mt19937 shuf(29);
+        for (float temp : {0.1f, 0.7f, 1.0f, 2.0f}) {
+            std::shuffle(logits.begin(), logits.end(), shuf);
+            for (float top_p : {0.01f, 0.5f, 0.95f, 1.0f}) {
+                const auto ref_dist = ink::build_filtered_distribution(
+                    logits.data(), V, temp, top_p, 0.0f, -1, 0.0f, 64, 0.0f, nullptr);
+                const auto fast_dist = ink::mg_try_topk64(
+                    logits.data(), V, temp, top_p, 64, 0.0f, 0.0f, nullptr);
+                EXPECT_TRUE(fast_dist == ref_dist);
+                std::mt19937 rng_fast(2026), rng_ref(2026);
+                for (int draw = 0; draw < 16; ++draw) {
+                    int32_t tok_fast = -1;
+                    const bool ok = ink::mg_try_sample_prefill_topk64(
+                        logits.data(), V, temp, top_p, 0.0f, 64, 0.0f,
+                        false, false, false, false, true, rng_fast, tok_fast);
+                    EXPECT_TRUE(ok);
+                    const int32_t tok_ref = ink::sample_token(
+                        logits, temp, top_p, rng_ref, 0.0f, -1, 0.0f, 64, 0.0f);
+                    EXPECT_EQ(tok_fast, tok_ref);
+                    EXPECT_TRUE(rng_fast == rng_ref);
+                }
+            }
+        }
+
+        // Negative / fallback cases: must return false, leave out_tok and rng untouched.
+        auto expect_fallback = [&](const float* ptr, int vocab, float temp, float top_p,
+                                   float eff_softcap, int top_k, float min_p,
+                                   bool gram_con, bool gram_act, bool pen_act,
+                                   bool ret_lp, bool allowed) {
+            std::mt19937 rng_fast(909), rng_before(909), rng_ref(909);
+            int32_t tok = -777;
+            const bool ok = ink::mg_try_sample_prefill_topk64(
+                ptr, vocab, temp, top_p, eff_softcap, top_k, min_p,
+                gram_con, gram_act, pen_act, ret_lp, allowed, rng_fast, tok);
+            EXPECT_TRUE(!ok);
+            EXPECT_EQ(tok, -777);
+            EXPECT_TRUE(rng_fast == rng_before);
+            if (ptr && vocab > 0 && std::isfinite(eff_softcap)) {
+                const int32_t fb = ink::sample_token(
+                    ptr, vocab, temp, top_p, rng_fast, eff_softcap, -1, 0.0f, top_k, min_p);
+                const int32_t rf = ink::sample_token(
+                    ptr, vocab, temp, top_p, rng_ref, eff_softcap, -1, 0.0f, top_k, min_p);
+                EXPECT_EQ(fb, rf);
+                EXPECT_TRUE(rng_fast == rng_ref);
+            }
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, false);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 20.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, -1.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, qnan, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, true, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, true, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, true, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, true, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 0, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 63, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 65, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 0.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.05f, false, false, false, false, true);
+        expect_fallback(logits.data(), V - 1, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(nullptr, V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+
+        std::sort(logits.begin(), logits.end(), std::greater<float>());
+        for (int idx : {1, 64}) {
+            const float old = logits[idx];
+            logits[idx] = logits[idx - 1];
+            expect_fallback(logits.data(), V, 1.f, 1.f, 0.f, 64, 0.f, false, false, false, false, true);
+            logits[idx] = old;
+        }
+        const float saved = logits.back();
+        logits.back() = qnan;
+        expect_fallback(logits.data(), V, 1.f, 1.f, 0.f, 64, 0.f, false, false, false, false, true);
+        logits.back() = saved;
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

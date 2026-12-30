@@ -381,6 +381,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (kv_int2 && cfg.head_dim != 128) {
         kv_int2 = false;
     }
+    prefill_cpu_topk64_ = mg_cpu_topk64_enabled(std::getenv("WARPGRID_MG_PREFILL_CPU_TOPK64"));
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
     MG_CHECK_CUBLAS(cublasCreate(&cublas));
@@ -887,6 +888,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
             use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF");
+    if (prefill_cpu_topk64_) {
+        fprintf(stderr, "[warpgrid] MuseGlimmer opt-in: prefill_cpu_topk64=1\n");
+    }
 }
 
 void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {

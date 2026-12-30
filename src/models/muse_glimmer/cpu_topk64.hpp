@@ -73,4 +73,29 @@ inline MgDistribution mg_try_topk64(
     return probs;
 }
 
+inline bool mg_prefill_cpu_topk64_allowed(
+    int slots, int tp, bool pp, int vocab, int unpadded_vocab, bool enabled) {
+    return enabled && slots >= 1 && tp == 1 && !pp &&
+           vocab == 202048 && unpadded_vocab == vocab;
+}
+
+// Exact opt-in solo prefill fast path for CUDA Muse-Glimmer (softcap already
+// applied on GPU in model.cu:341 so eff_softcap == 0.0f). Never consumes rng
+// when returning false so caller can fall back to generic sample_token.
+inline bool mg_try_sample_prefill_topk64(
+    const float* logits, int vocab, float temp, float top_p, float eff_softcap,
+    int top_k, float min_p, bool grammar_constraining, bool grammar_active,
+    bool penalty_active, bool return_logprobs, bool model_allowed,
+    std::mt19937& rng, int32_t& out_tok) {
+    if (!model_allowed || eff_softcap != 0.0f ||
+        grammar_constraining || grammar_active ||
+        penalty_active || return_logprobs) {
+        return false;
+    }
+    const auto dist = mg_try_topk64(logits, vocab, temp, top_p, top_k, min_p, 0.0f, nullptr);
+    if (dist.empty()) return false;
+    out_tok = sample_from_distribution(dist, rng);
+    return true;
+}
+
 } // namespace ink

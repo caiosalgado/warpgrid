@@ -7,6 +7,7 @@
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
+#include "models/muse_glimmer/cpu_topk64.hpp"
 #include "sampling.hpp"
 #include "speculative_driver.hpp"
 #include "vision_preprocess.hpp"
@@ -60,6 +61,16 @@ inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, in
             out_tok = model.forward_and_sample(toks, len, pos, temp, top_p, top_k, min_p, rng, slot);
             return true;
         }
+    }
+    return false;
+}
+
+template <typename M>
+inline bool supports_prefill_cpu_topk64_compat(const M& model) {
+    if constexpr (requires(const M& m) {
+        { m.supports_prefill_cpu_topk64() } -> std::convertible_to<bool>;
+    }) {
+        return model.supports_prefill_cpu_topk64();
     }
     return false;
 }
@@ -1403,8 +1414,14 @@ class OpenAIServer : public HttpServerBase {
                             }
                             r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
                         }
-                        first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                                 eff_softcap, -1, 0.0f, r->top_k, r->min_p);
+                        if (!mg_try_sample_prefill_topk64(
+                                logits.data(), (int)logits.size(), r->temperature, r->top_p, eff_softcap,
+                                r->top_k, r->min_p, r->grammar_constraining(), r->grammar_active(),
+                                r->penalty_tracker.active(), r->return_logprobs,
+                                supports_prefill_cpu_topk64_compat(model_), r->rng, first_tok)) {
+                            first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
+                                                     eff_softcap, -1, 0.0f, r->top_k, r->min_p);
+                        }
                         if (last && r->return_logprobs) {
                             r->push_logprob(
                                 compute_token_logprob(logits.data(), (int)logits.size(),
