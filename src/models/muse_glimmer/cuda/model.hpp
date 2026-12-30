@@ -194,6 +194,7 @@ public:
     bool use_cascade_prefix = true;
     int coal256_pipe_mode = 0;
     bool use_coal256_v2 = false;
+    bool use_coal256_v3 = false;
     bool use_gate_up_sk2 = false;
     bool use_ffn_w4a4_tc = false;
     int batch_decode_fast_mode = 0;

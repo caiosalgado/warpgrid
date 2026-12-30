@@ -270,7 +270,8 @@ void launch_mg_attn_gated_verify_splitk_tc(
     int sliding_window,
     int num_splits,
     cudaStream_t stream,
-    bool pipe_kv = false);
+    bool pipe_kv = false,
+    __half* out_half_scaled = nullptr);
 
 void launch_mg_df2_block_attn_splitk_tc(
     const __nv_bfloat16* q_blk,

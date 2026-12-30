@@ -48763,6 +48763,29 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("0"));
         EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("bad"));
         EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v2("1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3("bad"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v3("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v3(" 1 "));
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_o_proj_max_splitk(false), 4);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_o_proj_max_splitk(true), 2);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_down_proj_max_splitk(false), 4);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_down_proj_max_splitk(true), 3);
+        {
+            const auto d0 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!d0.coal256_v3);
+            const auto d1 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(d1.coal256_v3);
+            const auto d2 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(!d2.coal256_v3);
+        }
         EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc(nullptr));
         EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));

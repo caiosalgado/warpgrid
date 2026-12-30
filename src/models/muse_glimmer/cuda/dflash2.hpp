@@ -65,6 +65,7 @@ public:
     bool use_cuda_graph = true;
     int coal256_pipe_mode = 0;
     bool use_coal256_v2 = false;
+    bool use_coal256_v3 = false;
     bool use_gate_up_sk2 = false;
     bool use_verify_fast_epilogue = false;
     bool use_df2_tc_attn = false;
@@ -124,7 +125,7 @@ public:
 private:
     MuseGlimmerDf2Nvfp4 load_nvfp4(SafetensorsFile& st, const std::string& prefix, int N, int K);
     void nvfp4_linear(const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st,
-                      const __half* pre_scaled_x = nullptr);
+                      const __half* pre_scaled_x = nullptr, int max_split_k = 4);
 };
 
 }

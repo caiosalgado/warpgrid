@@ -58,18 +58,19 @@ MuseGlimmerDf2Nvfp4 MuseGlimmerDFlash2::load_nvfp4(SafetensorsFile& st, const st
 
 void MuseGlimmerDFlash2::nvfp4_linear(
     const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st,
-    const __half* pre_scaled_x) {
+    const __half* pre_scaled_x, int max_split_k) {
     if (M == 1 && use_fast_commit && W.K > 20480 && (W.K & 255) == 0) {
         const __half* x_half = nullptr;
-        const bool v2 = use_coal256_v2 &&
+        const bool v2 = (use_coal256_v2 || use_coal256_v3) &&
                         (pre_scaled_x != nullptr || (d_a_half_scaled != nullptr && W.K <= max_a_half_k_));
+        const bool v3 = v2 && use_coal256_v3;
         if (v2) {
             x_half = pre_scaled_x ? pre_scaled_x : d_a_half_scaled;
             if (!pre_scaled_x) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, W.K, st);
         }
         launch_mg_nvfp4_bf16_tc_gemm(
             X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
-            d_tc_splitk_scratch, coal256_pipe_mode, tc_splitk_scratch_floats, x_half, v2);
+            d_tc_splitk_scratch, coal256_pipe_mode, tc_splitk_scratch_floats, x_half, v2, max_split_k, v3);
         return;
     }
     if (M <= 1 || (M <= 16 && (W.K & 127) != 0)) {
@@ -78,15 +79,16 @@ void MuseGlimmerDFlash2::nvfp4_linear(
     }
     if (M <= 16) {
         const __half* x_half = nullptr;
-        const bool v2 = use_coal256_v2 && ((W.K & 255) == 0) &&
+        const bool v2 = (use_coal256_v2 || use_coal256_v3) && ((W.K & 255) == 0) &&
                         (pre_scaled_x != nullptr || (d_a_half_scaled != nullptr && W.K <= max_a_half_k_));
+        const bool v3 = v2 && use_coal256_v3;
         if (v2) {
             x_half = pre_scaled_x ? pre_scaled_x : d_a_half_scaled;
             if (!pre_scaled_x) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, W.K, st);
         }
         launch_mg_nvfp4_bf16_tc_gemm(
             X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
-            d_tc_splitk_scratch, coal256_pipe_mode, tc_splitk_scratch_floats, x_half, v2);
+            d_tc_splitk_scratch, coal256_pipe_mode, tc_splitk_scratch_floats, x_half, v2, max_split_k, v3);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, st);
@@ -134,6 +136,7 @@ void MuseGlimmerDFlash2::load(
     const MuseGlimmerDf2Opts df2_opts = muse_glimmer_df2_opts_from_env();
     coal256_pipe_mode = df2_opts.coal256_pipe_mode;
     use_coal256_v2 = df2_opts.coal256_v2;
+    use_coal256_v3 = df2_opts.coal256_v3;
     use_gate_up_sk2 = df2_opts.gate_up_sk2;
     use_verify_fast_epilogue = df2_opts.verify_fast_epilogue;
     use_df2_tc_attn = df2_opts.tc_attn;
@@ -211,7 +214,8 @@ void MuseGlimmerDFlash2::load(
     hooks.qkv_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Q, __nv_bfloat16* K, __nv_bfloat16* V, int M, cudaStream_t st) {
         const auto& lw = layers[(size_t)l];
         if (M <= 16) {
-            const bool v2 = use_coal256_v2 && M >= 2 && ((lw.q_proj.K & 255) == 0) && d_a_half_scaled != nullptr;
+            const bool v2 = (use_coal256_v2 || use_coal256_v3) && M >= 2 && ((lw.q_proj.K & 255) == 0) && d_a_half_scaled != nullptr;
+            const bool v3 = v2 && use_coal256_v3;
             if (v2) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, lw.q_proj.K, st);
             launch_mg_nvfp4_gemv_qkvg(
                 X,
@@ -220,7 +224,7 @@ void MuseGlimmerDFlash2::load(
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 1.0f, 0, nullptr,
                 M, lw.q_proj.K, st, coal256_pipe_mode, 0, 188,
-                d_tc_splitk_scratch, tc_splitk_scratch_floats, v2 ? d_a_half_scaled : nullptr, v2);
+                d_tc_splitk_scratch, tc_splitk_scratch_floats, v2 ? d_a_half_scaled : nullptr, v2, v3);
             return;
         }
         nvfp4_linear(X, lw.q_proj, Q, M, st);
@@ -230,7 +234,8 @@ void MuseGlimmerDFlash2::load(
     hooks.kv_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* K, __nv_bfloat16* V, int M, cudaStream_t st) {
         const auto& lw = layers[(size_t)l];
         if (M <= 16) {
-            const bool v2 = use_coal256_v2 && M >= 2 && ((lw.k_proj.K & 255) == 0) && d_a_half_scaled != nullptr;
+            const bool v2 = (use_coal256_v2 || use_coal256_v3) && M >= 2 && ((lw.k_proj.K & 255) == 0) && d_a_half_scaled != nullptr;
+            const bool v3 = v2 && use_coal256_v3;
             if (v2) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, M, lw.k_proj.K, st);
             launch_mg_nvfp4_gemv_qkvg(
                 X,
@@ -239,19 +244,22 @@ void MuseGlimmerDFlash2::load(
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 1.0f, 0, nullptr,
                 M, lw.k_proj.K, st, coal256_pipe_mode, 0, 188,
-                d_tc_splitk_scratch, tc_splitk_scratch_floats, v2 ? d_a_half_scaled : nullptr, v2);
+                d_tc_splitk_scratch, tc_splitk_scratch_floats, v2 ? d_a_half_scaled : nullptr, v2, v3);
             return;
         }
         nvfp4_linear(X, lw.k_proj, K, M, st);
         nvfp4_linear(X, lw.v_proj, V, M, st);
     };
     hooks.o_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, cudaStream_t st) {
-        nvfp4_linear(X, layers[(size_t)l].o_proj, Y, M, st);
+        nvfp4_linear(X, layers[(size_t)l].o_proj, Y, M, st, nullptr,
+                     muse_glimmer_c1_verify_o_proj_max_splitk(use_coal256_v3));
     };
     hooks.mlp_forward = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Y, int B, cudaStream_t st) {
         const auto& lw = layers[(size_t)l];
-        const bool v2 = use_coal256_v2 && B >= 2 && B <= 16 && ((hidden_size & 255) == 0) &&
+        const bool v2 = (use_coal256_v2 || use_coal256_v3) && B >= 2 && B <= 16 && ((hidden_size & 255) == 0) &&
                         d_a_half_scaled != nullptr && d_mlp_half_scaled != nullptr;
+        const bool v3 = v2 && use_coal256_v3;
+        const bool skip_mlp_bf16 = v3 && ((inter_size & 255) == 0);
         if (B <= 16) {
             if (v2) launch_mg_bf16_to_scaled_half(X, d_a_half_scaled, B, hidden_size, st);
             const bool use_gu_sk2 = v2 && use_gate_up_sk2 && d_gate_up_splitk != nullptr;
@@ -259,16 +267,19 @@ void MuseGlimmerDFlash2::load(
                 X,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale,
                 lw.up_proj.fp4, lw.up_proj.sc, lw.up_proj.global_scale,
-                d_mlp_act, B, inter_size, hidden_size, st, coal256_pipe_mode, 0, 188,
+                skip_mlp_bf16 ? nullptr : d_mlp_act, B, inter_size, hidden_size, st, coal256_pipe_mode, 0, 188,
                 v2 ? d_a_half_scaled : nullptr, v2 ? d_mlp_half_scaled : nullptr, v2,
                 use_gu_sk2 ? d_gate_up_splitk : nullptr,
-                use_gu_sk2 ? gate_up_splitk_floats : 0u);
+                use_gu_sk2 ? gate_up_splitk_floats : 0u,
+                v3);
         } else {
             nvfp4_linear(X, lw.gate_proj, d_mlp_act, B, st);
             nvfp4_linear(X, lw.up_proj, d_dequant_scratch, B, st);
             launch_mg_swiglu(d_mlp_act, d_dequant_scratch, d_mlp_act, B * inter_size, st);
         }
-        nvfp4_linear(d_mlp_act, lw.down_proj, Y, B, st, v2 ? d_mlp_half_scaled : nullptr);
+        nvfp4_linear(d_mlp_act, lw.down_proj, Y, B, st,
+                     (v2 && (inter_size & 255) == 0) ? d_mlp_half_scaled : nullptr,
+                     muse_glimmer_c1_verify_down_proj_max_splitk(v3));
     };
     hooks.block_attn = [this](int, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
                               const __nv_bfloat16* kc, const __nv_bfloat16* vc, __nv_bfloat16* out,
@@ -292,12 +303,13 @@ void MuseGlimmerDFlash2::load(
         }
     };
     hooks.lm_head_and_topk = [this](const __nv_bfloat16* d_x, int nd, float* d_top_v, int32_t* d_top_i, cudaStream_t st) {
-        const bool v2 = use_coal256_v2 && nd >= 2 && nd <= 16 && ((hidden_size & 255) == 0) && d_a_half_scaled != nullptr;
+        const bool v2 = (use_coal256_v2 || use_coal256_v3) && nd >= 2 && nd <= 16 && ((hidden_size & 255) == 0) && d_a_half_scaled != nullptr;
+        const bool v3 = v2 && use_coal256_v3;
         if (v2) launch_mg_bf16_to_scaled_half(d_x, d_a_half_scaled, nd, hidden_size, st);
         launch_mg_nvfp4_lm_head_softcap(
             d_x, pruned_lm_head.fp4, pruned_lm_head.sc, pruned_lm_head.global_scale,
             1.0f, 0.0f, d_logits_f32, nd, draft_vocab_size, hidden_size, st, coal256_pipe_mode, 0, 188,
-            v2 ? d_a_half_scaled : nullptr, v2);
+            v2 ? d_a_half_scaled : nullptr, v2, v3);
         if (engine.cfg.selector_top_k == 16) {
             if (muse_glimmer_df2_use_splitv_topk16(
                     use_splitv_topk16, engine.cfg.selector_top_k, nd, topk_part_max_rows,
@@ -401,7 +413,7 @@ void MuseGlimmerDFlash2::load(
         d_topk_part_v = nullptr;
         d_topk_part_i = nullptr;
     }
-    if (use_coal256_v2) {
+    if (use_coal256_v2 || use_coal256_v3) {
         const int q_dim_alloc = num_heads * head_dim;
         const int kv_dim_alloc = num_kv_heads * head_dim;
         const size_t max_sk_n = (size_t)std::max(8192, std::max(D, q_dim_alloc + 2 * kv_dim_alloc));
@@ -417,6 +429,9 @@ void MuseGlimmerDFlash2::load(
             gate_up_splitk_floats = 0;
             d_gate_up_splitk = nullptr;
         }
+        if (use_coal256_v3) {
+            launch_mg_init_v3_carveout();
+        }
     } else {
         tc_splitk_scratch_floats = 2u * 16u * 8192u;
         max_a_half_k_ = 0;
@@ -431,10 +446,10 @@ void MuseGlimmerDFlash2::load(
     loaded = true;
     fprintf(stderr,
             "[warpgrid] MuseGlimmer DFlash2 CUDA loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1, "
-            "coal256_pipe=%d, coal256_v2=%d, gate_up_sk2=%d, rope_lut=%d, tc_attn=%d, full_vocab=%d, splitv_topk16=%d, "
+            "coal256_pipe=%d, coal256_v2=%d, coal256_v3=%d, gate_up_sk2=%d, rope_lut=%d, tc_attn=%d, full_vocab=%d, splitv_topk16=%d, "
             "select_par=%d, fix_swa=%d, fast_commit=%d)\n",
             num_layers, block_size, mask_id, draft_vocab_size,
-            coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_gate_up_sk2 ? 1 : 0, use_verify_fast_epilogue ? 1 : 0,
+            coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_coal256_v3 ? 1 : 0, use_gate_up_sk2 ? 1 : 0, use_verify_fast_epilogue ? 1 : 0,
             use_df2_tc_attn ? 1 : 0,
             use_full_vocab ? 1 : 0, use_splitv_topk16 ? 1 : 0, use_select_par ? 1 : 0,
             use_fix_swa ? 1 : 0, use_fast_commit ? 1 : 0);

@@ -7,6 +7,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -4642,11 +4643,11 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel(
             float* g_part = splitk_buf + (size_t)(2 * sk + 0) * mn;
             float* u_part = splitk_buf + (size_t)(2 * sk + 1) * mn;
             const int gn0 = n0 + wid * 8 + tid_g * 2;
-            const bool even_inter = ((inter & 1) == 0);
+            const bool aligned_sk = ((inter & 1) == 0) && ((reinterpret_cast<uintptr_t>(splitk_buf) & 7u) == 0u);
             auto zero_pair = [&](int r) {
                 if (r >= M) return;
                 const size_t base = (size_t)r * (size_t)inter + (size_t)gn0;
-                if (gn0 + 1 < inter && even_inter) {
+                if (gn0 + 1 < inter && aligned_sk) {
                     *reinterpret_cast<float2*>(g_part + base) = make_float2(0.0f, 0.0f);
                     *reinterpret_cast<float2*>(u_part + base) = make_float2(0.0f, 0.0f);
                 } else {
@@ -4829,10 +4830,11 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel(
         const size_t mn = (size_t)M * (size_t)inter;
         float* g_part = splitk_buf + (size_t)(2 * sk + 0) * mn;
         float* u_part = splitk_buf + (size_t)(2 * sk + 1) * mn;
+        const bool aligned_sk = even_inter && ((reinterpret_cast<uintptr_t>(splitk_buf) & 7u) == 0u);
         auto store_part_pair = [&](int r, float g0, float u0, float g1, float u1) {
             if (r >= M) return;
             const size_t base = (size_t)r * (size_t)inter + (size_t)gn0;
-            if (gn0 + 1 < inter && even_inter) {
+            if (gn0 + 1 < inter && aligned_sk) {
                 *reinterpret_cast<float2*>(g_part + base) = make_float2(g0, g1);
                 *reinterpret_cast<float2*>(u_part + base) = make_float2(u0, u1);
             } else {
@@ -4858,7 +4860,7 @@ __global__ void mg_gate_up_splitk_swiglu_reduce_kernel(
     const int i0 = p * 2;
     if (i0 >= mn) return;
     const size_t mn_sz = (size_t)mn;
-    if (i0 + 1 < mn && ((mn & 1) == 0)) {
+    if (i0 + 1 < mn && ((mn & 1) == 0) && ((reinterpret_cast<uintptr_t>(splitk_buf) & 7u) == 0u)) {
         float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
         #pragma unroll
         for (int s = 0; s < SPLIT_K; ++s) {
@@ -5864,11 +5866,11 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v3_kernel(
             float* g_part = splitk_buf + (size_t)(2 * sk + 0) * mn;
             float* u_part = splitk_buf + (size_t)(2 * sk + 1) * mn;
             const int gn0 = n0 + wid * 8 + tid_g * 2;
-            const bool even_inter = ((inter & 1) == 0);
+            const bool aligned_sk = ((inter & 1) == 0) && ((reinterpret_cast<uintptr_t>(splitk_buf) & 7u) == 0u);
             auto zero_pair = [&](int r) {
                 if (r >= M) return;
                 const size_t base = (size_t)r * (size_t)inter + (size_t)gn0;
-                if (gn0 + 1 < inter && even_inter) {
+                if (gn0 + 1 < inter && aligned_sk) {
                     *reinterpret_cast<float2*>(g_part + base) = make_float2(0.0f, 0.0f);
                     *reinterpret_cast<float2*>(u_part + base) = make_float2(0.0f, 0.0f);
                 } else {
@@ -6057,10 +6059,11 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v3_kernel(
         const size_t mn = (size_t)M * (size_t)inter;
         float* g_part = splitk_buf + (size_t)(2 * sk + 0) * mn;
         float* u_part = splitk_buf + (size_t)(2 * sk + 1) * mn;
+        const bool aligned_sk = even_inter && ((reinterpret_cast<uintptr_t>(splitk_buf) & 7u) == 0u);
         auto store_part_pair = [&](int r, float g0, float u0, float g1, float u1) {
             if (r >= M) return;
             const size_t base = (size_t)r * (size_t)inter + (size_t)gn0;
-            if (gn0 + 1 < inter && even_inter) {
+            if (gn0 + 1 < inter && aligned_sk) {
                 *reinterpret_cast<float2*>(g_part + base) = make_float2(g0, g1);
                 *reinterpret_cast<float2*>(u_part + base) = make_float2(u0, u1);
             } else {
@@ -9111,8 +9114,10 @@ __global__ void mg_attn_gated_verify_split_reduce_kernel(
     const float* __restrict__ d_split_o,
     __nv_bfloat16* __restrict__ out,
     int T,
-    int Hq) {
+    int Hq,
+    __half* __restrict__ out_half_scaled) {
     constexpr int HD = 128;
+    constexpr float kXScale = 0.0625f;
     const int h = blockIdx.x;
     const int qt = blockIdx.y;
     const int d0 = threadIdx.x * 2;
@@ -9147,8 +9152,11 @@ __global__ void mg_attn_gated_verify_split_reduce_kernel(
     const float2 gf = mg_bf16x2_u32_to_f32x2(gv);
     const float sig0 = 1.0f / (1.0f + expf(-gf.x));
     const float sig1 = 1.0f / (1.0f + expf(-gf.y));
-    *reinterpret_cast<uint32_t*>(out + off) =
-        mg_pack_bf16x2((go0 * inv_l) * sig0, (go1 * inv_l) * sig1);
+    const uint32_t packed = mg_pack_bf16x2((go0 * inv_l) * sig0, (go1 * inv_l) * sig1);
+    *reinterpret_cast<uint32_t*>(out + off) = packed;
+    if (out_half_scaled != nullptr) {
+        *reinterpret_cast<__half2*>(out_half_scaled + off) = mg_bf16x2_u32_to_h2(packed, kXScale);
+    }
 }
 
 template <int NUM_SPLITS>
@@ -10007,7 +10015,8 @@ void launch_mg_attn_gated_verify_splitk_tc(
     int sliding_window,
     int num_splits,
     cudaStream_t stream,
-    bool pipe_kv) {
+    bool pipe_kv,
+    __half* out_half_scaled) {
     const bool ok = splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
                     kv_cap > 0 &&
                     muse_glimmer_verify_splitk_tc_eligible(
@@ -10016,6 +10025,9 @@ void launch_mg_attn_gated_verify_splitk_tc(
         launch_mg_attn_gated(
             q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
             T, Hq, Hkv, HD, kv_cap, sliding_window, stream, splitk);
+        if (out_half_scaled != nullptr) {
+            launch_mg_bf16_to_scaled_half(out, out_half_scaled, T, Hq * HD, stream);
+        }
         return;
     }
     const int q_groups = (Hq / Hkv) / 8;
@@ -10031,7 +10043,7 @@ void launch_mg_attn_gated_verify_splitk_tc(
                 d_start_pos, start_pos_fallback, T, Hq, Hkv, kv_cap, sliding_window);
         }
         mg_attn_gated_verify_split_reduce_kernel<S><<<dim3(Hq, T), dim3(64), 0, stream>>>(
-            gate, splitk->m, splitk->l, splitk->o, out, T, Hq);
+            gate, splitk->m, splitk->l, splitk->o, out, T, Hq, out_half_scaled);
     };
     switch (num_splits) {
         case 4:  launch_splits(std::integral_constant<int, 4>{});  break;
@@ -10042,6 +10054,9 @@ void launch_mg_attn_gated_verify_splitk_tc(
             launch_mg_attn_gated(
                 q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                 T, Hq, Hkv, HD, kv_cap, sliding_window, stream, splitk);
+            if (out_half_scaled != nullptr) {
+                launch_mg_bf16_to_scaled_half(out, out_half_scaled, T, Hq * HD, stream);
+            }
             break;
     }
 }
@@ -13593,9 +13608,11 @@ __global__ void mg_split_qkvg_scale_bf16_kernel(
 }  // namespace
 
 void launch_mg_init_v3_carveout() {
-    static bool initialized = false;
-    if (initialized) return;
-    initialized = true;
+    static std::atomic<uint64_t> initialized_mask{0};
+    int dev = 0;
+    const bool got_dev = (cudaGetDevice(&dev) == cudaSuccess) && (dev >= 0) && (dev < 64);
+    const uint64_t bit = got_dev ? (uint64_t{1} << dev) : 0u;
+    if (got_dev && (initialized_mask.load(std::memory_order_acquire) & bit) != 0u) return;
     auto set_c100 = [](const void* fn) {
         (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     };
@@ -13610,6 +13627,9 @@ void launch_mg_init_v3_carveout() {
     set_c100(reinterpret_cast<const void*>(mg_nvfp4_lm_head_softcap_tc_coal256_v3_kernel<6>));
     set_c100(reinterpret_cast<const void*>(mg_nvfp4_lm_head_argmax_stage1_v3_kernel<6>));
     set_c100(reinterpret_cast<const void*>(mg_attn_gated_prefill_tc_ragged_kernel));
+    if (got_dev) {
+        initialized_mask.fetch_or(bit, std::memory_order_release);
+    }
 }
 
 void launch_mg_qk_norm_rope_kv_write_ragged(

@@ -548,6 +548,18 @@ inline bool muse_glimmer_parse_coal256_v2(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
+inline bool muse_glimmer_parse_coal256_v3(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline constexpr int muse_glimmer_c1_verify_o_proj_max_splitk(bool use_coal256_v3) {
+    return use_coal256_v3 ? 2 : 4;
+}
+
+inline constexpr int muse_glimmer_c1_verify_down_proj_max_splitk(bool use_coal256_v3) {
+    return use_coal256_v3 ? 3 : 4;
+}
+
 inline bool muse_glimmer_parse_gate_up_sk2(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
@@ -923,6 +935,7 @@ struct MuseGlimmerDf2Opts {
     int coal256_pipe_mode = 0;    // WARPGRID_MG_COAL256_PIPE (default 0 OFF, 1 opt-in)
     bool coal256_pipe = false;    // coal256_pipe_mode > 0
     bool coal256_v2 = false;      // WARPGRID_MG_COAL256_V2 (default 0 OFF)
+    bool coal256_v3 = false;      // WARPGRID_MG_COAL256_V3 (default 0 OFF)
     bool gate_up_sk2 = false;     // WARPGRID_MG_GATE_UP_SK2 (default 0 OFF)
     int verify_fast_epilogue_mode = 0; // WARPGRID_MG_VERIFY_FAST_EPILOGUE (0=OFF, 1=W3 SWA16, 2=exact SWA32)
     bool verify_fast_epilogue = false; // verify_fast_epilogue_mode > 0
@@ -940,7 +953,8 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     const char* fast_commit_env = nullptr,
     const char* coal256_v2_env = nullptr,
     const char* verify_fast_epilogue_env = nullptr,
-    const char* gate_up_sk2_env = nullptr) {
+    const char* gate_up_sk2_env = nullptr,
+    const char* coal256_v3_env = nullptr) {
     MuseGlimmerDf2Opts o{};
     o.full_vocab = muse_glimmer_parse_env_flag(full_vocab_env, false);
     o.splitv_topk16 = muse_glimmer_parse_env_flag(splitv_topk16_env, false);
@@ -949,6 +963,7 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     o.coal256_pipe_mode = muse_glimmer_parse_coal256_pipe_mode(coal256_pipe_env);
     o.coal256_pipe = (o.coal256_pipe_mode > 0);
     o.coal256_v2 = muse_glimmer_parse_coal256_v2(coal256_v2_env);
+    o.coal256_v3 = muse_glimmer_parse_coal256_v3(coal256_v3_env);
     o.gate_up_sk2 = muse_glimmer_parse_gate_up_sk2(gate_up_sk2_env);
     o.verify_fast_epilogue_mode = muse_glimmer_parse_verify_fast_epilogue_mode(verify_fast_epilogue_env);
     o.verify_fast_epilogue = (o.verify_fast_epilogue_mode > 0);
@@ -968,7 +983,8 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_env() {
         std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"),
         std::getenv("WARPGRID_MG_COAL256_V2"),
         std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"),
-        std::getenv("WARPGRID_MG_GATE_UP_SK2"));
+        std::getenv("WARPGRID_MG_GATE_UP_SK2"),
+        std::getenv("WARPGRID_MG_COAL256_V3"));
 }
 
 inline constexpr bool muse_glimmer_df2_use_full_vocab(
