@@ -8194,13 +8194,15 @@ void launch_mg_attn_gated_batch(
     int kv_cap,
     int sliding_window,
     cudaStream_t stream,
-    const MuseGlimmerCudaAttnSplitkScratch* splitk) {
+    const MuseGlimmerCudaAttnSplitkScratch* splitk,
+    bool batch_attn_fast,
+    int sm_count) {
     if (B <= 0) return;
     const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
                               splitk->max_rows >= B && splitk->max_Hq >= Hq && splitk->max_splits >= 1);
     if (has_scratch && muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD)) {
         const int num_splits = muse_glimmer_gqa_splitk_num_splits(
-            B, Hkv, 0, sliding_window, true, true, splitk->max_splits);
+            B, Hkv, 0, sliding_window, true, true, splitk->max_splits, batch_attn_fast, sm_count);
         const int g = Hq / Hkv;
         dim3 grid(Hkv, num_splits, B);
         auto launch_gqa = [&](auto hpw_tag) {
@@ -8964,6 +8966,89 @@ __global__ void mg_swiglu_quant_nvfp4_swiz_kernel(
     *reinterpret_cast<uint2*>(dst_u8) = make_uint2(w0, w1);
 }
 
+template <int SPLIT_K>
+__global__ void mg_gate_up_splitk_swiglu_quant_nvfp4_swiz_kernel(
+    const float* __restrict__ splitk_buf,
+    float gsg_s,
+    float gsu_s,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int I) {
+    const int K_s = I >> 4;
+    const int m = blockIdx.y;
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M_s_pad || blk >= K_s) return;
+
+    if (m >= M) {
+        if (m < M_pad) {
+            uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(I >> 1) + (size_t)blk * 8u;
+            *reinterpret_cast<uint2*>(dst_u8) = make_uint2(0u, 0u);
+        }
+        out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = 0u;
+        return;
+    }
+
+    const size_t mn_sz = (size_t)M * (size_t)I;
+    const size_t base_off = (size_t)m * (size_t)I + (size_t)blk * 16u;
+    float vals[16];
+    float bmax = 0.0f;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        float4 g4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 u4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int s = 0; s < SPLIT_K; ++s) {
+            const float4 gv = *reinterpret_cast<const float4*>(
+                splitk_buf + (size_t)(2 * s + 0) * mn_sz + base_off + (size_t)(q * 4));
+            const float4 uv = *reinterpret_cast<const float4*>(
+                splitk_buf + (size_t)(2 * s + 1) * mn_sz + base_off + (size_t)(q * 4));
+            g4.x += gv.x; g4.y += gv.y; g4.z += gv.z; g4.w += gv.w;
+            u4.x += uv.x; u4.y += uv.y; u4.z += uv.z; u4.w += uv.w;
+        }
+        const float gs0 = g4.x * gsg_s;
+        const float gs1 = g4.y * gsg_s;
+        const float gs2 = g4.z * gsg_s;
+        const float gs3 = g4.w * gsg_s;
+        const float y0 = (gs0 / (1.0f + expf(-gs0))) * (u4.x * gsu_s);
+        const float y1 = (gs1 / (1.0f + expf(-gs1))) * (u4.y * gsu_s);
+        const float y2 = (gs2 / (1.0f + expf(-gs2))) * (u4.z * gsu_s);
+        const float y3 = (gs3 / (1.0f + expf(-gs3))) * (u4.w * gsu_s);
+        const float2 f0 = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+        const float2 f1 = __bfloat1622float2(__floats2bfloat162_rn(y2, y3));
+        vals[4 * q + 0] = f0.x;
+        vals[4 * q + 1] = f0.y;
+        vals[4 * q + 2] = f1.x;
+        vals[4 * q + 3] = f1.y;
+        bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+    }
+
+    uint8_t s_u8 = 0u;
+    float inv_s = 0.0f;
+    if (bmax > 0.0f) {
+        const float sc = fminf(448.0f, bmax * (1.0f / 6.0f));
+        s_u8 = (uint8_t)__nv_cvt_float_to_fp8(sc, __NV_SATFINITE, __NV_E4M3);
+        if (s_u8 == 0u && bmax > 1e-6f) s_u8 = 1u;
+        const float s_real = mg_e4m3(s_u8);
+        if (s_real > 0.0f) inv_s = 1.0f / s_real;
+    }
+    out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = s_u8;
+    uint32_t w0 = 0u, w1 = 0u;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[2 * p] * inv_s, vals[2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[8 + 2 * p] * inv_s, vals[8 + 2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        w0 |= (b0 << (p * 8));
+        w1 |= (b1 << (p * 8));
+    }
+    uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(I >> 1) + (size_t)blk * 8u;
+    *reinterpret_cast<uint2*>(dst_u8) = make_uint2(w0, w1);
+}
+
 }
 
 void launch_mg_swizzle_nvfp4_scales(
@@ -9006,6 +9091,38 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
     const int K_s = I >> 4;
     mg_swiglu_quant_nvfp4_swiz_kernel<<<dim3((unsigned)((K_s + 127) / 128), (unsigned)M_s_pad), 128, 0, stream>>>(
         gate, up, out_fp4, out_sc_swiz, M, M_pad, M_s_pad, I);
+}
+
+void launch_mg_nvfp4_gate_up_swiglu_quant_nvfp4_swiz(
+    const __half* x_half_scaled,
+    const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg,
+    const uint8_t* wu_fp4, const uint8_t* wu_sc, float gsu,
+    float* gate_up_splitk_buf,
+    size_t gate_up_splitk_floats,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int inter,
+    int K,
+    cudaStream_t stream) {
+    if (M < 2 || M > 16 || inter <= 0 || (inter & 63) != 0 || K < 512 || (K & 255) != 0 ||
+        !x_half_scaled || !gate_up_splitk_buf || !out_fp4 || !out_sc_swiz) {
+        return;
+    }
+    const size_t need_sk2 = 4u * (size_t)M * (size_t)inter;
+    if (gate_up_splitk_floats < need_sk2) return;
+    constexpr int BN_WARPS = 4;
+    constexpr int BN = BN_WARPS * 8;
+    constexpr int SK = 2;
+    dim3 grid_sk((inter + BN - 1) / BN, SK);
+    mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel<BN_WARPS, SK><<<grid_sk, dim3(BN_WARPS * 32), 0, stream>>>(
+        x_half_scaled, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu,
+        nullptr, nullptr, gate_up_splitk_buf, M, inter, K);
+    const int K_s = inter >> 4;
+    mg_gate_up_splitk_swiglu_quant_nvfp4_swiz_kernel<SK><<<dim3((unsigned)((K_s + 127) / 128), (unsigned)M_s_pad), 128, 0, stream>>>(
+        gate_up_splitk_buf, gsg * 16.0f, gsu * 16.0f, out_fp4, out_sc_swiz, M, M_pad, M_s_pad, inter);
 }
 
 namespace {

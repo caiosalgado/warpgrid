@@ -108,6 +108,21 @@ void launch_mg_nvfp4_gate_up_swiglu(
     float* gate_up_splitk_buf = nullptr,
     size_t gate_up_splitk_floats = 0);
 
+void launch_mg_nvfp4_gate_up_swiglu_quant_nvfp4_swiz(
+    const __half* x_half_scaled,
+    const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg,
+    const uint8_t* wu_fp4, const uint8_t* wu_sc, float gsu,
+    float* gate_up_splitk_buf,
+    size_t gate_up_splitk_floats,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int inter,
+    int K,
+    cudaStream_t stream);
+
 void launch_mg_quant_bf16_to_nvfp4_rowwise(
     const __nv_bfloat16* x,
     uint8_t* out_fp4,
@@ -268,7 +283,9 @@ void launch_mg_attn_gated_batch(
     int kv_cap,
     int sliding_window,
     cudaStream_t stream,
-    const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr);
+    const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
+    bool batch_attn_fast = false,
+    int sm_count = 188);
 
 void launch_mg_nvfp4_lm_head_softcap(
     const __nv_bfloat16* x,

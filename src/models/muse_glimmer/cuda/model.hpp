@@ -174,6 +174,8 @@ public:
     bool use_coal256_v2 = false;
     bool use_gate_up_sk2 = false;
     bool use_ffn_w4a4_tc = false;
+    bool use_batch_decode_fast = false;
+    bool use_batch_attn_fast = false;
     int verify_fast_epilogue_mode = 0;
     bool use_vcap_dense_prior = false;
     int verify_splitk_tc_splits = 0;
@@ -600,7 +602,7 @@ private:
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
-                     const __half* pre_scaled_x = nullptr);
+                     const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);
@@ -614,7 +616,8 @@ private:
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
                                           bool run_embed = true, bool run_lm_head = true,
                                           int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
-                                          bool allow_lt = true, bool use_cascade = false);
+                                          bool allow_lt = true, bool use_cascade = false,
+                                          bool fused_greedy_argmax = false);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,

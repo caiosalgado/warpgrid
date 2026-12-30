@@ -1258,6 +1258,112 @@ void test_w3c_fast_epilogue(cudaStream_t st, std::mt19937& rng) {
            "pipelined SPLITK_TC (S=16 SWA & S=32 Full)=0 bit_diff, RoPE LUT cos>0.999999, inline aux_tap+half=0 bit_diff\n");
 }
 
+void test_c16_batch_fused_swiglu_nvfp4(cudaStream_t st, std::mt19937& rng) {
+    // Verify fused mg_gate_up_splitk_swiglu_quant_nvfp4_swiz_kernel<2> matches
+    // mg_gate_up_splitk_swiglu_reduce_kernel<2> + mg_quant_bf16_to_nvfp4_swiz_kernel
+    // with 0 bit_diff on BOTH d_act_fp4 (including zero-padded M..M_pad-1) AND
+    // d_act_sc_swiz (including zero-padded M..M_s_pad-1), plus CUDA Graph capture/replay 0 bit_diff!
+    const int D = 3584;
+    const int I = 2048; // multiple of 64 (swizzle K_s % 4 == 0) & 32 (BN=32)
+    std::vector<uint8_t> wg_f, wg_s, wu_f, wu_s;
+    rand_nvfp4(I, D, rng, wg_f, wg_s);
+    rand_nvfp4(I, D, rng, wu_f, wu_s);
+    auto* dwg_f = dev_alloc_copy(wg_f); auto* dwg_s = dev_alloc_copy(wg_s);
+    auto* dwu_f = dev_alloc_copy(wu_f); auto* dwu_s = dev_alloc_copy(wu_s);
+
+    const size_t sk_floats = 4u * 16u * (size_t)I;
+    float* d_sk = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_sk, sk_floats * sizeof(float)));
+
+    for (int M : {8, 16}) {
+        const int M_pad = ((M + 15) / 16) * 16;
+        const int M_s_pad = ((M_pad + 127) / 128) * 128;
+        auto hx = rand_bf16((size_t)M * D, rng, 0.35f);
+        auto* dx = dev_alloc_copy(hx);
+        __half* dx_half = nullptr;
+        __nv_bfloat16* d_mlp_bf16 = nullptr;
+        const size_t fp4_bytes = (size_t)M_pad * (size_t)(I >> 1);
+        const size_t sc_bytes = (size_t)M_s_pad * (size_t)(I >> 4);
+        uint8_t *dfp4_ref = nullptr, *dsc_ref = nullptr;
+        uint8_t *dfp4_fused = nullptr, *dsc_fused = nullptr;
+        uint8_t *dfp4_graph = nullptr, *dsc_graph = nullptr;
+        CHECK_CUDA(cudaMalloc(&dx_half, (size_t)M * D * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d_mlp_bf16, (size_t)M * I * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&dfp4_ref, fp4_bytes));
+        CHECK_CUDA(cudaMalloc(&dsc_ref, sc_bytes));
+        CHECK_CUDA(cudaMalloc(&dfp4_fused, fp4_bytes));
+        CHECK_CUDA(cudaMalloc(&dsc_fused, sc_bytes));
+        CHECK_CUDA(cudaMalloc(&dfp4_graph, fp4_bytes));
+        CHECK_CUDA(cudaMalloc(&dsc_graph, sc_bytes));
+
+        // Poison outputs with 0xAA to prove padded rows M..M_pad-1 / M..M_s_pad-1 are cleanly zeroed
+        CHECK_CUDA(cudaMemsetAsync(dfp4_ref, 0xAA, fp4_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(dsc_ref, 0xAA, sc_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(dfp4_fused, 0xAA, fp4_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(dsc_fused, 0xAA, sc_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(dfp4_graph, 0xAA, fp4_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(dsc_graph, 0xAA, sc_bytes, st));
+
+        ink::launch_mg_bf16_to_scaled_half(dx, dx_half, M, D, st);
+
+        // Reference: COAL256_V2 GATE_UP_SK2 -> BF16 -> mg_quant_bf16_to_nvfp4_swiz
+        ink::launch_mg_nvfp4_gate_up_swiglu(
+            dx, dwg_f, dwg_s, 0.25f, dwu_f, dwu_s, 0.22f,
+            d_mlp_bf16, M, I, D, st, 0, 0, 188,
+            dx_half, nullptr, true, d_sk, sk_floats);
+        ink::launch_mg_quant_bf16_to_nvfp4_swiz(
+            d_mlp_bf16, dfp4_ref, dsc_ref, M, M_pad, M_s_pad, I, st);
+
+        // Fused: COAL256_V2 GATE_UP_SK2 -> fused SwiGLU + NVFP4 swiz
+        ink::launch_mg_nvfp4_gate_up_swiglu_quant_nvfp4_swiz(
+            dx_half, dwg_f, dwg_s, 0.25f, dwu_f, dwu_s, 0.22f,
+            d_sk, sk_floats, dfp4_fused, dsc_fused, M, M_pad, M_s_pad, I, D, st);
+
+        // CUDA Graph capture + replay verification
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        ink::launch_mg_nvfp4_gate_up_swiglu_quant_nvfp4_swiz(
+            dx_half, dwg_f, dwg_s, 0.25f, dwu_f, dwu_s, 0.22f,
+            d_sk, sk_floats, dfp4_graph, dsc_graph, M, M_pad, M_s_pad, I, D, st);
+        CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphDestroy(graph));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        CHECK_CUDA(cudaGraphExecDestroy(exec));
+
+        std::vector<uint8_t> hfp4_ref(fp4_bytes), hsc_ref(sc_bytes);
+        std::vector<uint8_t> hfp4_fused(fp4_bytes), hsc_fused(sc_bytes);
+        std::vector<uint8_t> hfp4_graph(fp4_bytes), hsc_graph(sc_bytes);
+        CHECK_CUDA(cudaMemcpy(hfp4_ref.data(), dfp4_ref, fp4_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hsc_ref.data(), dsc_ref, sc_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hfp4_fused.data(), dfp4_fused, fp4_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hsc_fused.data(), dsc_fused, sc_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hfp4_graph.data(), dfp4_graph, fp4_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hsc_graph.data(), dsc_graph, sc_bytes, cudaMemcpyDeviceToHost));
+
+        REQUIRE(hfp4_ref == hfp4_fused);
+        REQUIRE(hsc_ref == hsc_fused);
+        REQUIRE(hfp4_ref == hfp4_graph);
+        REQUIRE(hsc_ref == hsc_graph);
+        // Verify padded fp4 tail rows are strictly zero when M < M_pad
+        for (int m = M; m < M_pad; ++m) {
+            for (int c = 0; c < (I >> 1); ++c) {
+                REQUIRE(hfp4_fused[(size_t)m * (size_t)(I >> 1) + (size_t)c] == 0u);
+            }
+        }
+
+        cudaFree(dx); cudaFree(dx_half); cudaFree(d_mlp_bf16);
+        cudaFree(dfp4_ref); cudaFree(dsc_ref);
+        cudaFree(dfp4_fused); cudaFree(dsc_fused);
+        cudaFree(dfp4_graph); cudaFree(dsc_graph);
+    }
+
+    cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s); cudaFree(d_sk);
+    printf("[PASS] C16 BATCH FUSED SWIGLU->NVFP4_SWIZ: M={8,16} eager & CUDA Graph replay = 0 bit_diff (fp4 + swiz scales + zero-pad)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1273,8 +1379,9 @@ int main() {
     test_w4b_gate_up_sk2(st, rng);
     test_w4c_ffn_w4a4_tc_multiwarp(st, rng);
     test_w3c_fast_epilogue(st, rng);
+    test_c16_batch_fused_swiglu_nvfp4(st, rng);
 
     CHECK_CUDA(cudaStreamDestroy(st));
-    printf("ALL C1 WAVE 4 CUDA VERIFY TESTS PASSED!\n");
+    printf("ALL C1 WAVE 4 + C16 BATCH V1 CUDA VERIFY TESTS PASSED!\n");
     return 0;
 }

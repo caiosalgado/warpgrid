@@ -471,9 +471,24 @@ inline constexpr int muse_glimmer_cascade_prefix_splits(
 
 inline constexpr int muse_glimmer_gqa_splitk_num_splits(
     int rows, int Hkv, int pos_hint, int sliding_window,
-    bool has_device_pos, bool has_scratch, int max_splits) {
+    bool has_device_pos, bool has_scratch, int max_splits,
+    bool batch_attn_fast = false, int sm_count = 188) {
     if (!has_scratch || rows <= 0 || Hkv <= 0 || max_splits <= 1) return 1;
     const int cap = (max_splits < kMgAttnMaxSplits) ? max_splits : kMgAttnMaxSplits;
+    if (batch_attn_fast && rows >= 2) {
+        if (!has_device_pos) {
+            const int eff_k = (sliding_window > 0 && pos_hint + 1 > sliding_window)
+                                  ? sliding_window
+                                  : (pos_hint + 1);
+            if (eff_k < 512) return 1;
+        }
+        const int target_blocks = (sm_count > 32) ? sm_count : 188;
+        const int base = rows * Hkv;
+        int s = (target_blocks + base - 1) / base;
+        const int fast_cap = (cap < 16) ? cap : 16;
+        if (s > fast_cap) s = fast_cap;
+        return (s < 1) ? 1 : s;
+    }
     if (sliding_window > 0) {
         if (!has_device_pos) {
             const int eff_k = (pos_hint + 1 < sliding_window) ? (pos_hint + 1) : sliding_window;
@@ -538,6 +553,14 @@ inline bool muse_glimmer_parse_gate_up_sk2(const char* env_val) {
 }
 
 inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline bool muse_glimmer_parse_batch_decode_fast(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline bool muse_glimmer_parse_batch_attn_fast(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
