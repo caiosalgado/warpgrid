@@ -339,6 +339,11 @@ class OpenAIServer : public HttpServerBase {
         run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0);
+        const bool retain_slot_prefix = [&]() {
+            if constexpr (requires { { model_.retain_inplace_prefix() } -> std::convertible_to<bool>; })
+                return bool(model_.retain_inplace_prefix());
+            return true;
+        }();
         int inplace_max_trunc = 0;
         if constexpr (requires(const ModelT& m) { m.inplace_prefix_max_truncate(); }) {
             inplace_max_trunc = model_.inplace_prefix_max_truncate();
@@ -641,7 +646,7 @@ class OpenAIServer : public HttpServerBase {
                     (unsigned long long)r->req_id, r->pos, r->cached_tokens, r->prompt_ids.size());
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
-            if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
+            if (!(use_inplace_cache && retain_slot_prefix && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;

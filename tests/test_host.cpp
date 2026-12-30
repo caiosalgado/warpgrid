@@ -35884,6 +35884,8 @@ int main(int argc, char** argv) {
         check_traits.template operator()<ink::MuseGlimmerModel>();
 #endif
         struct MuseInplaceServerModel : cov::ScriptedModel {
+            bool cold = false;
+            bool retain_inplace_prefix() const { return !cold; }
             std::vector<int> first_prefill_starts;
             std::vector<bool> dspark_committed;
             int max_trunc = 8192;
@@ -35950,6 +35952,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ((int)mm->first_prefill_starts.size(), 2);
         EXPECT_EQ(mm->first_prefill_starts[0], 0);
         EXPECT_TRUE(mm->first_prefill_starts[1] > 500);
+        auto* cold = new MuseInplaceServerModel();
+        cold->cold = true;
+        cold->cfg = mm->cfg;
+        cold->max_slots = mm->max_slots;
+        cold->num_snapshots = 0;
+        cold->max_seq_len = mm->max_seq_len;
+        cold->num_kv_blocks = mm->num_kv_blocks;
+        cold->max_batch_tokens = mm->max_batch_tokens;
+        cold->draft_k = mm->draft_k;
+        const int cold_port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*cold, *fx.tok, "muse-cold-test", p);
+        });
+        EXPECT_TRUE(cold_port > 0);
+        for (const auto& body : {body1, body2}) {
+            auto response = cov::http_req(cold_port, "POST", "/v1/chat/completions", body);
+            EXPECT_EQ(response.status, 200);
+        }
+        EXPECT_EQ((int)cold->first_prefill_starts.size(), 2);
+        EXPECT_EQ(cold->first_prefill_starts.at(0), 0);
+        EXPECT_EQ(cold->first_prefill_starts.at(1), 0);
         EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
         EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
 
@@ -47633,6 +47655,16 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, true));
     });
 
+    run_test("muse_glimmer_nvfp4_pack_opt_in", []() {
+        constexpr int starts[]{0, 128}, rows[]{128, 255}, short_rows[]{128, 127};
+        using ink::mg_can_pack_nvfp4;
+        EXPECT_TRUE(mg_can_pack_nvfp4(true, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(false, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, false, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, false, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, rows, 1, 128));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, short_rows, 2, 255));
+    });
     run_test("muse_glimmer_bf16_pack_partition", []() {
         using ink::mg_can_pack_bf16;
         constexpr int contiguous[]{0, 128};

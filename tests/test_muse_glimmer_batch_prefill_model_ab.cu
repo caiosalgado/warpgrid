@@ -2,7 +2,7 @@
 // on Muse-Glimmer-1.5-30B-NVFP4 (default OFF, single-GPU, no PP/TP/DFlash2, max_slots >= 2):
 //   1. Negative controls:
 //      - env unset -> batch_prefill_enabled() == false
-//      - max_slots=1 with env="1" -> batch_prefill_enabled() == false (C1 protected)
+//      - max_slots=1 with env="1" or "nvfp4" -> batch_prefill_enabled() == false (C1 protected)
 //      - K=1 call -> delegates to serial forward_logits/forward_and_greedy (0 batch_prefill_calls, 0 bit diffs)
 //   2. Parity + KV-cache integrity (serial per-slot vs batched prefill + subsequent T=1 decode):
 //      - Heterogeneous short batch (K=4, lens {24, 32, 48, 60}, T_total=164 < 256, with pre-populated
@@ -290,27 +290,34 @@ int main(int argc, char** argv) {
     }
 
     int failures = 0;
+    unsetenv("WARPGRID_MG_COLD_SLOTS");
     unsetenv("WARPGRID_MG_PREFILL_BF16_PACK");
 
-    // 1. Negative controls: unset and max_slots=1 with "1"
+    // 1. Negative controls: unset and max_slots=1 with "1" or "nvfp4"
     {
         unsetenv("WARPGRID_MG_BATCH_PREFILL");
         auto m_unset = std::make_unique<ink::MuseGlimmerModel>();
         m_unset->load(model_dir, 2048, 2048, 4);
-        const bool ok_unset = !m_unset->batch_prefill_enabled() && !m_unset->pack_bf16_prefill;
+        const bool ok_unset = m_unset->retain_inplace_prefix() && !m_unset->batch_prefill_enabled() && !m_unset->pack_bf16_prefill;
         printf("[neg_ctrl] unset max_slots=4 enabled=%d -> %s\n", (int)m_unset->batch_prefill_enabled(), ok_unset ? "PASS" : "FAIL");
         if (!ok_unset) ++failures;
         m_unset.reset();
         CHECK_CUDA(cudaDeviceSynchronize());
 
-        setenv("WARPGRID_MG_BATCH_PREFILL", "1", 1);
-        auto m_c1 = std::make_unique<ink::MuseGlimmerModel>();
-        m_c1->load(model_dir, 2048, 2048, 1);
-        const bool ok_c1 = !m_c1->batch_prefill_enabled();
-        printf("[neg_ctrl] env=1 max_slots=1 enabled=%d -> %s\n", (int)m_c1->batch_prefill_enabled(), ok_c1 ? "PASS" : "FAIL");
-        if (!ok_c1) ++failures;
-        m_c1.reset();
-        CHECK_CUDA(cudaDeviceSynchronize());
+        setenv("WARPGRID_MG_COLD_SLOTS", "1", 1);
+        for (const char* mode : {"1", "nvfp4"}) {
+            setenv("WARPGRID_MG_BATCH_PREFILL", mode, 1);
+            auto m_c1 = std::make_unique<ink::MuseGlimmerModel>();
+            m_c1->load(model_dir, 2048, 2048, 1);
+            using Mode = ink::MuseGlimmerModel::MgBatchPrefillMode;
+            const bool ok_c1 = !m_c1->batch_prefill_enabled() && !m_c1->retain_inplace_prefix() &&
+                m_c1->batch_prefill_mode == (mode[0] == '1' ? Mode::Exact : Mode::PackedNvfp4);
+            printf("[neg_ctrl] env=%s max_slots=1 enabled=%d -> %s\n", mode,
+                   (int)m_c1->batch_prefill_enabled(), ok_c1 ? "PASS" : "FAIL");
+            if (!ok_c1) ++failures;
+            m_c1.reset();
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
     }
 
     // 2. Positive multi-slot validation (max_slots=16, max_chunk=2048)
@@ -382,6 +389,35 @@ int main(int argc, char** argv) {
     run_abba_timing(*model, "exact_c8_154",  8,  154, tokens);
     run_abba_timing(*model, "exact_c13_154", 13, 154, tokens);
     run_abba_timing(*model, "exact_c4_256",  4,  256, tokens);
+
+    if (model->use_nvfp4_tc_attn && model->use_nvfp4_tc_prefill) {
+        // Report drift against serial. Quantization is not an exact mode.
+        model->batch_prefill_mode = ink::MuseGlimmerModel::MgBatchPrefillMode::PackedNvfp4;
+        const auto before = model->nvfp4_prefill_layers;
+        run_parity_batch(*model, "nvfp4_single", {0}, {154}, tokens, true, failures);
+        run_parity_batch(*model, "nvfp4_ineligible", {0, 0}, {127, 154}, tokens, true, failures);
+        if (model->nvfp4_prefill_layers != before) ++failures;
+        run_parity_batch(*model, "nvfp4_drift", {0, 32}, {128, 255}, tokens, false, failures);
+        const int offsets[]{0, 128}, lengths[]{128, 255}, slots[]{0, 1}, starts[]{0, 0};
+        auto isolate = [&](const std::vector<int32_t>& input) {
+            model->reset_cache(0);
+            model->reset_cache(1);
+            std::vector<float> logits;
+            model->forward_batch_prefill_logits(input.data(), offsets, lengths, slots, starts, 2, 383, logits);
+            return logits;
+        };
+        const auto baseline = isolate(tokens);
+        auto changed = tokens;
+        std::fill_n(changed.begin(), 128, 12345);
+        const auto perturb = isolate(changed);
+        const size_t v = model->cfg.vocab_size;
+        const bool isolated = baseline.size() == 2*v && perturb.size() == 2*v &&
+            std::memcmp(baseline.data(), perturb.data(), v*sizeof(float)) != 0 &&
+            std::memcmp(baseline.data()+v, perturb.data()+v, v*sizeof(float)) == 0;
+        const auto count = model->nvfp4_prefill_layers - before;
+        printf("[nvfp4] isolated=%d layers=%llu\n", int(isolated), (unsigned long long)count);
+        if (!isolated || count != 4ull * model->cfg.num_hidden_layers) ++failures;
+    }
 
     model.reset();
     CHECK_CUDA(cudaDeviceSynchronize());

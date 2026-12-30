@@ -25,4 +25,10 @@ constexpr bool mg_can_pack_bf16(const int* offsets, const int* lens, int count, 
     return end == total;
 }
 
+// The whole batch is padded once. No per-slice Lt output is written.
+constexpr bool mg_can_pack_nvfp4(bool requested, bool attn, bool mlp,
+                                 const int* offsets, const int* lens, int count, int total) {
+    return requested && attn && mlp && mg_can_pack_bf16(offsets, lens, count, total);
+}
+
 } // namespace ink

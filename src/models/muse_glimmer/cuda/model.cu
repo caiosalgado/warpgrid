@@ -63,11 +63,12 @@ bool mg_capture_graph_or_eager(cudaStream_t stream, cudaGraphExec_t* exec_out, B
 MuseGlimmerModel::~MuseGlimmerModel() {
     if (use_batch_prefill) {
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer batch_prefill summary: calls=%llu seqs=%llu tokens=%llu packed_projections=%llu\n",
+                "[warpgrid] MuseGlimmer batch_prefill summary: calls=%llu seqs=%llu tokens=%llu packed_projections=%llu nvfp4_layers=%llu\n",
                 (unsigned long long)batch_prefill_calls,
                 (unsigned long long)batch_prefill_seqs,
                 (unsigned long long)batch_prefill_tokens,
-                (unsigned long long)packed_prefill_projections);
+                (unsigned long long)packed_prefill_projections,
+                (unsigned long long)nvfp4_prefill_layers);
     }
     if (sampler_stats) {
         fprintf(stderr, "[warpgrid] Muse sampler rows=%llu radix=%llu host_fallback=%llu\n",
@@ -390,6 +391,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     batch_prefill_mode = MgBatchPrefillMode::Off;
     batch_prefill_calls = 0;
     packed_prefill_projections = 0;
+    nvfp4_prefill_layers = 0;
+    const char* cold = std::getenv("WARPGRID_MG_COLD_SLOTS");
+    cold_slots = cold && std::strcmp(cold, "1") == 0;
     const char* pack = std::getenv("WARPGRID_MG_PREFILL_BF16_PACK");
     pack_bf16_prefill = pack && std::strcmp(pack, "1") == 0;
     batch_prefill_seqs = 0;
@@ -397,6 +401,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (const char* ev = std::getenv("WARPGRID_MG_BATCH_PREFILL"); ev && ev[0] != '\0') {
         if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "exact") == 0) {
             batch_prefill_mode = MgBatchPrefillMode::Exact;
+            use_batch_prefill = true;
+        } else if (std::strcmp(ev, "nvfp4") == 0) {
+            batch_prefill_mode = MgBatchPrefillMode::PackedNvfp4;
             use_batch_prefill = true;
         }
     }
@@ -919,7 +926,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
             use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF",
             batch_prefill_enabled()
-                ? (pack_bf16_prefill ? "ON(EXACT+BF16_PACK)" : "ON(EXACT)")
+                ? (batch_prefill_mode == MgBatchPrefillMode::PackedNvfp4 ? "ON(NVFP4)" :
+                   pack_bf16_prefill ? "ON(EXACT+BF16_PACK)" : "ON(EXACT)")
                 : "OFF");
 }
 
@@ -2099,8 +2107,10 @@ void MuseGlimmerModel::forward_batch_prefill_gpu(
         d_hidden, T_total, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
     launch_mg_rmsnorm(d_hidden, layers[0].input_layernorm, d_norm, T_total, D, cfg.rms_norm_eps, true, stream);
 
-    // Changing the GEMM shape can change cuBLAS rounding. Only try the
-    // two MLP expansions on full contiguous batches of short prompts.
+    // Quantizing activations is a separate, approximate experiment.
+    const bool nvfp4 = mg_can_pack_nvfp4(batch_prefill_mode == MgBatchPrefillMode::PackedNvfp4,
+                                         use_nvfp4_tc_attn, use_nvfp4_tc_prefill,
+                                         h_offsets, h_lens, K, T_total);
     const bool packed = pack_bf16_prefill && batch_prefill_mode == MgBatchPrefillMode::Exact &&
                         mg_can_pack_bf16(h_offsets, h_lens, K, T_total);
 
@@ -2113,7 +2123,14 @@ void MuseGlimmerModel::forward_batch_prefill_gpu(
         for (int i = 0; i < K; ++i) {
             if (h_lens[i] <= 16) { all_gt16 = false; break; }
         }
-        if (all_gt16) {
+        const bool packed_lt = nvfp4 && allow_qkvg_lt && lw.o_proj.sc_swiz &&
+                               lw.mlp_gate_proj.sc_swiz && lw.mlp_up_proj.sc_swiz && lw.mlp_down_proj.sc_swiz;
+        if (packed_lt) {
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.q_proj, d_q, false);
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.k_proj, d_k, true);
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.v_proj, d_v, true);
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.gate_proj, d_gate, true);
+        } else if (all_gt16) {
             linear_proj_batch_reuse_dequant(h_offsets, h_lens, K, d_norm, lw.q_proj, d_q, allow_qkvg_lt);
             linear_proj_batch_reuse_dequant(h_offsets, h_lens, K, d_norm, lw.k_proj, d_k, allow_qkvg_lt);
             linear_proj_batch_reuse_dequant(h_offsets, h_lens, K, d_norm, lw.v_proj, d_v, allow_qkvg_lt);
@@ -2166,8 +2183,12 @@ void MuseGlimmerModel::forward_batch_prefill_gpu(
                 nullptr, spos, ti, Hq, Hkv, HD, lw.kv_cap, sw, stream, &attn_splitk);
         }
 
-        linear_proj_batch_reuse_dequant(
-            h_offsets, h_lens, K, d_attn_out, lw.o_proj, d_sub_out, use_nvfp4_tc_attn);
+        if (packed_lt) {
+            linear_proj_nvfp4_lt(T_total, d_attn_out, lw.o_proj, d_sub_out, false);
+        } else {
+            linear_proj_batch_reuse_dequant(
+                h_offsets, h_lens, K, d_attn_out, lw.o_proj, d_sub_out, use_nvfp4_tc_attn);
+        }
 
         launch_mg_post_norm_res_pre_norm(
             d_sub_out, lw.post_attention_layernorm, d_hidden,
@@ -2183,7 +2204,16 @@ void MuseGlimmerModel::forward_batch_prefill_gpu(
                 break;
             }
         }
-        if (all_w4a16_gt16) {
+        if (packed_lt) {
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);
+            linear_proj_nvfp4_lt(T_total, d_norm, lw.mlp_up_proj, d_mlp_up, true);
+            const int padded = ((T_total + 15) / 16) * 16;
+            launch_mg_swiglu_quant_nvfp4_swiz(
+                d_mlp_gate, d_mlp_up, d_act_fp4, d_act_sc_swiz,
+                T_total, padded, ((padded + 127) / 128) * 128, I, stream);
+            linear_proj_nvfp4_lt(T_total, nullptr, lw.mlp_down_proj, d_sub_out, true);
+            ++nvfp4_prefill_layers;
+        } else if (all_w4a16_gt16) {
             const int* rows = packed ? &T_total : h_lens;
             const int groups = packed ? 1 : K;
             linear_proj_batch_reuse_dequant(h_offsets, rows, groups, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);

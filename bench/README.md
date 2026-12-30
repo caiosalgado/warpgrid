@@ -158,3 +158,16 @@ cuBLAS version. Verify with `make tests/test_muse_glimmer_batch_prefill_model_ab
 and `./tests/test_muse_glimmer_batch_prefill_model_ab --model MODEL_DIR`
 before timing. Compare serial and grouped prefill with identical sampler
 settings and check TTFT and outputs independently.
+
+For a cold-request control, set `WARPGRID_MG_COLD_SLOTS=1` on Muse CUDA.
+It discards reusable prefix metadata on slot release, including draft state.
+It does not erase device memory. Check reported cached counts on every request.
+The separate `--no-prefix-cache` switch controls the radix pool and snapshots.
+
+`WARPGRID_MG_BATCH_PREFILL=nvfp4` is an approximate experiment for contiguous
+groups of two or more 128–255 token segments. It uses the existing cuBLASLt
+projections with quantized activations, keeping attention and KV per slot.
+Unsupported layers retain per-slot projections. The BF16 packing flag applies
+only to exact mode. Check the shutdown counter `nvfp4_layers` and compare
+quality separately. The CUDA model test measures logit drift and checks
+isolation by changing one sequence while holding the second fixed.

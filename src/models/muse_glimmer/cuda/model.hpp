@@ -166,9 +166,12 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
-    enum class MgBatchPrefillMode : uint8_t { Off = 0, Exact = 1 };
+    enum class MgBatchPrefillMode : uint8_t { Off = 0, Exact = 1, PackedNvfp4 = 2 };
     MgBatchPrefillMode batch_prefill_mode = MgBatchPrefillMode::Off;
     bool use_batch_prefill = false;
+    bool cold_slots = false;
+    bool retain_inplace_prefix() const { return !cold_slots; }
+    uint64_t nvfp4_prefill_layers = 0;
     bool pack_bf16_prefill = false;
     uint64_t packed_prefill_projections = 0;
     uint64_t batch_prefill_calls = 0;
