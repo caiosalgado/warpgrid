@@ -437,6 +437,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     use_df2_fast_commit = muse_glimmer_parse_df2_fast_commit(
         std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"));
     t1_exact = muse_glimmer_t1_exact_from_env();
+    prefill_cpu_topk64_ = mg_cpu_topk64_enabled(std::getenv("WARPGRID_MG_PREFILL_CPU_TOPK64"));
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
     MG_CHECK_CUBLAS(cublasCreate(&cublas));
@@ -1102,14 +1103,14 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         verify_fast_epilogue_mode > 0 || use_vcap_dense_prior ||
         verify_splitk_tc_splits > 0 ||
         use_verify_argmax_par || use_df2_fast_commit || t1_exact.any_enabled() ||
-        decode_lt_lm_head_min_b != 4) {
+        prefill_cpu_topk64_ || decode_lt_lm_head_min_b != 4) {
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer C1 opt-in stack (SMs=%d): coal256_pipe=%d, coal256_v2=%d, coal256_v3=%d, "
                 "gate_up_sk2=%d, ffn_w4a4_tc=%d, batch_decode_fast=%d, batch_attn_fast=%d, "
                 "radix_splitv=%d, prefill_ragged=%d, "
                 "verify_fast_epilogue=%d, vcap_dense_prior=%d, verify_splitk_tc=%d, "
                 "verify_argmax_par=%d, df2_fast_commit=%d, decode_lt_lm_head_min_b=%d, "
-                "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d\n",
+                "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d, prefill_cpu_topk64=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_coal256_v3 ? 1 : 0,
                 use_gate_up_sk2 ? 1 : 0, use_ffn_w4a4_tc ? 1 : 0,
                 batch_decode_fast_mode, batch_attn_fast_mode,
@@ -1117,7 +1118,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 verify_fast_epilogue_mode, use_vcap_dense_prior ? 1 : 0,
                 verify_splitk_tc_splits,
                 use_verify_argmax_par ? 1 : 0, use_df2_fast_commit ? 1 : 0, decode_lt_lm_head_min_b,
-                t1_exact.attn_fast, t1_exact.gemv_fast, t1_exact.argmax_par ? 1 : 0);
+                t1_exact.attn_fast, t1_exact.gemv_fast, t1_exact.argmax_par ? 1 : 0,
+                prefill_cpu_topk64_ ? 1 : 0);
     }
 }
 

@@ -4,6 +4,7 @@
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/cpu_topk64.hpp"
 #include "models/muse_glimmer/kvqsa.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/vision.hpp"
@@ -206,6 +207,7 @@ public:
     bool use_df2_fast_commit = false;
     int verify_argmax_max_rows = 0;
     MuseGlimmerT1ExactConfig t1_exact{};
+    bool prefill_cpu_topk64_ = false;
     int sm_count_ = 188;
 
     int inplace_max_trunc_ = 0;
@@ -433,6 +435,11 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr);
     bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
+    }
+    bool supports_prefill_cpu_topk64() const {
+        return mg_prefill_cpu_topk64_allowed(
+            max_slots, tp_size, pp_cfg.enabled(),
+            cfg.vocab_size, cfg.unpadded_vocab_size, prefill_cpu_topk64_);
     }
     int32_t forward_and_sample(
         const int32_t* h_tokens, int T, int start_pos,
