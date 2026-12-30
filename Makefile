@@ -308,7 +308,7 @@ NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/
 GLM_LOOP_CUDA_HDRS := src/models/glm_loop/cuda/model.hpp
 HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/device_arena.hpp src/models/hy4_flash/cuda/shared_attention.hpp src/models/hy4_flash/cuda/shared_attention.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh src/models/hy4_flash/cuda/fitq2_banks.hpp src/models/hy4_flash/cuda/limits.hpp src/models/hy4_flash/cuda/vision_kernels.cuh src/models/hy4_flash/cuda/vision.cuh src/models/hy4_flash/vision.hpp
 DORY2_CUDA_HDRS := src/models/dory2/cuda/kernels.cuh src/models/dory2/cuda/model.hpp
-CUDA_HDRS += src/models/muse_glimmer/cuda/sample_radix.cuh src/models/muse_glimmer/cuda/prefill_pack.hpp src/models/muse_glimmer/sampled_dispatch_policy.hpp $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS) $(DORY2_CUDA_HDRS)
+CUDA_HDRS += src/models/muse_glimmer/cpu_topk64.hpp src/models/muse_glimmer/cuda/sample_radix.cuh src/models/muse_glimmer/cuda/prefill_pack.hpp src/models/muse_glimmer/sampled_dispatch_policy.hpp $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS) $(DORY2_CUDA_HDRS)
 
 all: $(TARGET)
 

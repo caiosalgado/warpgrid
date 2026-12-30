@@ -1,3 +1,4 @@
+#include "models/muse_glimmer/cpu_topk64.hpp"
 #include "models/muse_glimmer/cuda/model.hpp"
 #include "cuda/kernels_gguf.cuh"
 #include "models/inkling/cuda/kernels.cuh"
@@ -5806,6 +5807,18 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
         if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
             dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
             if (!dry_pens.empty()) dp = &dry_pens;
+        }
+        if (B == 1 && temps[b] > 0.f) {
+            static const bool enabled = mg_cpu_topk64_enabled(std::getenv("WARPGRID_MG_CPU_TOPK64"));
+            if (mg_cpu_topk64_allowed(B, max_slots, tp_size, pp_cfg.enabled(), enabled)) {
+                const auto dist = mg_try_topk64(row, cfg.vocab_size, temps[b], top_ps[b],
+                                               top_ks ? top_ks[b] : 0,
+                                               min_ps ? min_ps[b] : 0.f, tb, dp);
+                if (!dist.empty()) {
+                    h_out_tokens[b] = sample_from_distribution(dist, *rngs[b]);
+                    continue;
+                }
+            }
         }
         h_out_tokens[b] = sample_token(
             row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b],
