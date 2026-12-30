@@ -1275,7 +1275,16 @@ void test_c16_batch_fused_swiglu_nvfp4(cudaStream_t st, std::mt19937& rng) {
     float* d_sk = nullptr;
     CHECK_CUDA(cudaMalloc(&d_sk, sk_floats * sizeof(float)));
 
-    for (int M : {8, 16}) {
+    auto nvfp4_swizzle_idx = [](int row, int col, int K_s_pad) -> size_t {
+        const int tm = row >> 7;
+        const int tk = col >> 2;
+        const int m_in = row & 127;
+        const int k_in = col & 3;
+        return ((size_t)tm * (size_t)(K_s_pad >> 2) + (size_t)tk) * 512u
+             + (size_t)(m_in & 31) * 16u + (size_t)(m_in >> 5) * 4u + (size_t)k_in;
+    };
+
+    for (int M : {7, 8, 16}) {
         const int M_pad = ((M + 15) / 16) * 16;
         const int M_s_pad = ((M_pad + 127) / 128) * 128;
         auto hx = rand_bf16((size_t)M * D, rng, 0.35f);
@@ -1353,6 +1362,13 @@ void test_c16_batch_fused_swiglu_nvfp4(cudaStream_t st, std::mt19937& rng) {
                 REQUIRE(hfp4_fused[(size_t)m * (size_t)(I >> 1) + (size_t)c] == 0u);
             }
         }
+        // Verify padded swizzled scale rows m in [M, M_s_pad) are strictly zero
+        const int K_s = I >> 4;
+        for (int m = M; m < M_s_pad; ++m) {
+            for (int blk = 0; blk < K_s; ++blk) {
+                REQUIRE(hsc_fused[nvfp4_swizzle_idx(m, blk, K_s)] == 0u);
+            }
+        }
 
         cudaFree(dx); cudaFree(dx_half); cudaFree(d_mlp_bf16);
         cudaFree(dfp4_ref); cudaFree(dsc_ref);
@@ -1361,7 +1377,7 @@ void test_c16_batch_fused_swiglu_nvfp4(cudaStream_t st, std::mt19937& rng) {
     }
 
     cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s); cudaFree(d_sk);
-    printf("[PASS] C16 BATCH FUSED SWIGLU->NVFP4_SWIZ: M={8,16} eager & CUDA Graph replay = 0 bit_diff (fp4 + swiz scales + zero-pad)\n");
+    printf("[PASS] C16 BATCH FUSED SWIGLU->NVFP4_SWIZ: M={7,8,16} eager & CUDA Graph replay = 0 bit_diff (fp4 + swiz scales + zero-pad)\n");
 }
 
 } // namespace
