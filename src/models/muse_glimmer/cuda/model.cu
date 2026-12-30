@@ -184,6 +184,7 @@ void MuseGlimmerModel::gpu_free(void* ptr) {
 }
 
 void MuseGlimmerModel::release_nvfp4_weight(MuseGlimmerNvfp4Weight& w) {
+    gpu_free(w.resident);
     gpu_free(w.fp4);
     gpu_free(w.sc);
     gpu_free(w.sc_swiz);
@@ -911,6 +912,34 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (pp_cfg.enabled()) {
         pp_act_buf.resize((size_t)max_T * (size_t)D);
     }
+    // Expand the same unscaled weights as the BF16 scratch path, once.
+    // Each allocation is independently releasable with its NVFP4 weight.
+    const char* resident_mib = std::getenv("WARPGRID_MG_PREFILL_RESIDENT_MIB");
+    if (resident_mib && tp_size == 1 && !pp_cfg.enabled() && !df2.loaded &&
+        mg_prefill_cache_supported(kv_int2, kvqsa_loaded_)) {
+        size_t available = 0, total = 0;
+        MG_CHECK_CUDA(cudaMemGetInfo(&available, &total));
+        const size_t budget = mg_resident_bytes(resident_mib, available);
+        resident_budget_bytes = budget;
+        size_t used = 0;
+        int count = 0;
+        for (auto& layer : layers) {
+            for (auto* w : {&layer.mlp_gate_proj, &layer.mlp_up_proj, &layer.mlp_down_proj,
+                            &layer.q_proj, &layer.k_proj, &layer.v_proj, &layer.gate_proj, &layer.o_proj}) {
+                if (!w->fp4 || !w->sc || w->resident || w->N <= 0 || w->K <= 0) continue;
+                const size_t bytes = size_t(w->N) * w->K * sizeof(__nv_bfloat16);
+                if (bytes > budget - used) continue;
+                w->resident = static_cast<__nv_bfloat16*>(gpu_alloc(bytes));
+                launch_mg_dequant_nvfp4_to_bf16(w->fp4, w->sc, 1.0f, w->resident, w->N, w->K, stream);
+                used += bytes;
+                ++count;
+            }
+        }
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        weight_bytes_total_ += used;
+        fprintf(stderr, "[warpgrid] Muse resident BF16 projections=%d bytes=%zu budget=%zu\n",
+                count, used, budget);
+    }
     model_load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     bool rdma_on = false;
 #ifdef WARPGRID_USE_IBVERBS
@@ -1620,14 +1649,16 @@ void MuseGlimmerModel::linear_proj(
         launch_mg_nvfp4_bf16_tc_gemm(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream, d_tc_splitk_scratch);
         return;
     }
-    launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, stream);
+    if (!W.resident) {
+        launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, stream);
+    }
     const float alpha = W.global_scale;
     const float beta = 0.0f;
     MG_CHECK_CUBLAS(cublasGemmEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
         W.N, M, W.K,
         &alpha,
-        d_dequant_scratch, CUDA_R_16BF, W.K,
+        W.resident ? W.resident : d_dequant_scratch, CUDA_R_16BF, W.K,
         A, CUDA_R_16BF, W.K,
         &beta,
         C, CUDA_R_16BF, W.N,
@@ -2038,7 +2069,7 @@ void MuseGlimmerModel::linear_proj_batch_reuse_dequant(
             break;
         }
     }
-    if (any_dequant) {
+    if (any_dequant && !W.resident) {
         launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, stream);
     }
     const float alpha = W.global_scale;
@@ -2057,7 +2088,7 @@ void MuseGlimmerModel::linear_proj_batch_reuse_dequant(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 W.N, ti, W.K,
                 &alpha,
-                d_dequant_scratch, CUDA_R_16BF, W.K,
+                W.resident ? W.resident : d_dequant_scratch, CUDA_R_16BF, W.K,
                 Ai, CUDA_R_16BF, W.K,
                 &beta,
                 Ci, CUDA_R_16BF, W.N,

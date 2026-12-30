@@ -341,6 +341,107 @@ int main(int argc, char** argv) {
         tokens[i] = 100 + (int32_t)((i * 7919 + 137) % 30000);
     }
 
+    // Hold tokens fixed and vary only the partition or the previous suffix.
+    const size_t vocab = model->cfg.vocab_size;
+    auto compare = [&](const char* name, const std::vector<float>& a,
+                       const std::vector<float>& b, size_t rows, bool exact) {
+        if (a.size() != rows*vocab || b.size() != a.size()) { ++failures; return; }
+        for (size_t i = 0; i < rows; ++i) {
+            auto r = compare_logits(a.data()+i*vocab, b.data()+i*vocab, vocab);
+            printf("[probe] %s row=%zu diff=%zu max=%g kl=%g top=%d/%d\n",
+                   name, i, r.bit_diff, r.max_abs, r.kl, r.top1_a, r.top1_b);
+            if (r.nonfin || (exact && r.bit_diff)) ++failures;
+        }
+    };
+    auto serial = [&](int prefix, bool overwrite, bool same_shape = false) {
+        model->reset_cache(0);
+        std::vector<float> logits;
+        if (prefix) {
+            auto previous = tokens;
+            if (overwrite) std::fill(previous.begin()+prefix, previous.begin()+189, 12345);
+            model->forward_logits(previous.data(), (overwrite || same_shape) ? 189 : prefix, 0, logits, 0);
+        }
+        model->forward_logits(tokens.data()+prefix, 189-prefix, prefix, logits, 0);
+        return logits;
+    };
+    const size_t stride = size_t(model->cfg.num_key_value_heads)*model->cfg.head_dim;
+    auto snapshot = [&]() {
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<uint16_t> data(2*189*stride*model->layers.size());
+        size_t off = 0;
+        for (size_t l = 0; l < model->layers.size(); ++l) {
+            for (auto* cache : {model->slots[0].k_caches[l], model->slots[0].v_caches[l]}) {
+                CHECK_CUDA(cudaMemcpy(data.data()+off, cache, 189*stride*sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                off += 189*stride;
+            }
+        }
+        return data;
+    };
+    const auto full = serial(0, false);
+    const auto full_kv = snapshot();
+    auto first_diff = [&](const char* label, int begin, int end) {
+        const auto current = snapshot();
+        for (size_t i = 0; i < 2*model->layers.size(); ++i) {
+            const auto off = (189*i+begin)*stride;
+            if (std::memcmp(full_kv.data()+off, current.data()+off, (end-begin)*stride*sizeof(uint16_t))) {
+                printf("[probe] %s first=%zu %c\n", label, i/2, i%2 ? 'V' : 'K');
+                return;
+            }
+        }
+        printf("[probe] %s equal\n", label);
+    };
+    for (int n : {32, 33}) {
+        printf("[probe] prefix=%d\n", n);
+        const auto split = serial(n, false);
+        first_diff("split-prefix", 0, n);
+        first_diff("split-suffix", n, 189);
+        const auto control = serial(n, false, true);
+        compare("split-control", split, control, 1, false);
+        const auto reused = serial(n, true);
+        compare("same-shape-suffix", control, reused, 1, true);
+        first_diff("reuse-prefix", 0, n);
+        first_diff("reuse-suffix", n, 189);
+        compare("full-reused", full, reused, 1, false);
+        compare("full-split", full, split, 1, false);
+        compare("split-reused", split, reused, 1, false);
+        compare("reused-repeat", reused, serial(n, true), 1, true);
+    }
+    if (std::getenv("WARPGRID_MG_PREFILL_RESIDENT_MIB")) {
+        auto grouped = [&]() {
+            model->pack_bf16_prefill = true;
+            const int offsets[]{0,189}, lengths[]{189,154}, slots[]{0,1}, starts[]{0,0};
+            model->reset_cache(0);
+            model->reset_cache(1);
+            std::vector<float> out, next;
+            model->forward_batch_prefill_logits(tokens.data(), offsets, lengths, slots, starts, 2, 343, out);
+            model->forward_logits(tokens.data()+189, 1, 189, next, 0);
+            out.insert(out.end(), next.begin(), next.end());
+            model->pack_bf16_prefill = false;
+            return out;
+        };
+        const auto packed = grouped();
+        auto saved = model->layers;
+        size_t count = 0, bytes = 0;
+        bool fits = false;
+        for (auto& l : model->layers) {
+            for (auto* w : {&l.q_proj, &l.k_proj, &l.v_proj, &l.gate_proj, &l.o_proj,
+                            &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj}) {
+                const size_t size = size_t(w->N)*w->K*sizeof(__nv_bfloat16);
+                fits |= w->fp4 && w->sc && size && size <= model->resident_budget_bytes;
+                if (w->resident) {
+                    ++count;
+                    bytes += size;
+                }
+                w->resident = nullptr;
+            }
+        }
+        printf("[probe] resident=%zu\n", count);
+        if ((count != 0) != fits || bytes > model->resident_budget_bytes) ++failures;
+        compare("resident-serial", full, serial(0, false), 1, true);
+        compare("resident-packed-next", packed, grouped(), 3, true);
+        model->layers.swap(saved);
+    }
+
     // The final 257 rows would occupy 272 rows at offset 1791.
     {
         const int offsets[]{0, 1536, 1791}, lengths[]{1536, 255, 257};

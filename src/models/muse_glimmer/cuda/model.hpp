@@ -38,6 +38,7 @@ struct MuseGlimmerNvfp4Weight {
     int N_pad = 0;
     int K = 0;
     float global_scale = 1.0f;
+    __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model
 };
 
 struct MuseGlimmerLayerWeightsCuda {
@@ -326,6 +327,7 @@ public:
     double model_load_s_ = 0.0;
     float logit_softcap_ = 20.0f;
     size_t kv_bytes_total_ = 0;
+    size_t resident_budget_bytes = 0;
     size_t weight_bytes_total_ = 0;
     bool unified_memory_ = false;
     std::vector<void*> owned_allocs;

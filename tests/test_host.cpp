@@ -47655,6 +47655,18 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, true));
     });
 
+    run_test("muse_glimmer_resident_prefill_budget", []() {
+        using ink::mg_resident_bytes;
+        constexpr auto free_bytes = 90ull << 30;
+        EXPECT_TRUE(!mg_resident_bytes(nullptr, free_bytes));
+        for (auto invalid : {"", "0", "-1", " 2", "1g", "61441", "9999999999999"})
+            EXPECT_TRUE(!mg_resident_bytes(invalid, free_bytes));
+        EXPECT_TRUE(!mg_resident_bytes("512", 8ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("512", free_bytes) == (512ull << 20));
+        EXPECT_TRUE(mg_resident_bytes("61440", free_bytes) == (60ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("61440", 9ull << 30) == (1ull << 30));
+    });
+
     run_test("muse_glimmer_nvfp4_pack_opt_in", []() {
         constexpr int starts[]{0, 128}, rows[]{128, 255}, short_rows[]{128, 127};
         using ink::mg_can_pack_nvfp4;
