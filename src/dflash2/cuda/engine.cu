@@ -1,5 +1,6 @@
 #include "dflash2/cuda/engine.cuh"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -380,6 +381,16 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     } else {
         use_commit_graph = false;
     }
+    use_rope_lut = opts.use_rope_lut;
+    if (use_rope_lut && cfg.head_dim > 0 && (cfg.head_dim & 1) == 0 && cfg.rope_theta > 0.0f) {
+        const int half = cfg.head_dim >> 1;
+        std::vector<float> h_inv((size_t)half);
+        for (int d = 0; d < half; ++d) {
+            h_inv[(size_t)d] = static_cast<float>(std::pow((double)cfg.rope_theta, -2.0 * (double)d / (double)cfg.head_dim));
+        }
+        d_rope_inv_freq = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)half));
+        DF2_CHECK_CUDA(cudaMemcpyAsync(d_rope_inv_freq, h_inv.data(), sizeof(float) * (size_t)half, cudaMemcpyHostToDevice, stream));
+    }
     swa_window = dflash2_server_swa_window(cfg);
     DF2_CHECK_CUDA(cudaStreamSynchronize(stream));
     loaded = true;
@@ -442,7 +453,7 @@ void DFlash2CudaEngine::store_context_kv(
                     }
                     dflash2_cuda::launch_head_norm_rope(
                         d_ctx_k, lw.k_norm, T, tp_plan.n_kv_heads_local, cfg.head_dim, 0, d_cpos,
-                        cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                        cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream, d_rope_inv_freq);
                     __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
                     __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
                     dflash2_cuda::launch_store_ring_kv_devpos(
@@ -483,7 +494,7 @@ void DFlash2CudaEngine::store_context_kv(
             }
             dflash2_cuda::launch_head_norm_rope(
                 d_ctx_k, lw.k_norm, cur_T, tp_plan.n_kv_heads_local, cfg.head_dim, cur_start, nullptr,
-                cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream, d_rope_inv_freq);
             __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
             __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
             dflash2_cuda::launch_store_ring_kv(d_ctx_k, d_ctx_v, kc, vc, cur_T, cur_start, cap, kv_dim, stream);
@@ -553,7 +564,7 @@ void DFlash2CudaEngine::store_context_kv_batch(
         }
         dflash2_cuda::launch_head_norm_rope_batch(
             d_ctx_k, lw.k_norm, total, tp_plan.n_kv_heads_local, cfg.head_dim, d_ctx_pos,
-            cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+            cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream, d_rope_inv_freq);
         dflash2_cuda::launch_store_ring_kv_batch(
             d_ctx_k, d_ctx_v, k_cache[(size_t)l], v_cache[(size_t)l], d_ctx_pos, d_ctx_slot,
             total, cap, kv_dim, stream);
@@ -619,9 +630,9 @@ void DFlash2CudaEngine::run_draft_backbone(int B, int nd, int slot_id, const int
         }
 
         dflash2_cuda::launch_head_norm_rope(
-            d_q, lw.q_norm, B, n_q_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+            d_q, lw.q_norm, B, n_q_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream, d_rope_inv_freq);
         dflash2_cuda::launch_head_norm_rope(
-            d_k, lw.k_norm, B, n_kv_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+            d_k, lw.k_norm, B, n_kv_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream, d_rope_inv_freq);
 
         const __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
         const __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;

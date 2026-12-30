@@ -630,7 +630,32 @@ inline double dspark_batch_prior_round_ms(int batch_size, int total_rows, bool p
     return base_ms + slope_ms * static_cast<double>(std::max(1, total_rows));
 }
 
-inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1) {
+inline bool vcap_parse_dense_prior_flag(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return false;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return false;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return false;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    return (*endp == '\0' && v > 0);
+}
+
+inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1, bool dense_prior = false) {
+    int rows = batch_size * L;
+    if (rows < 1) rows = 1;
+    if (dense_prior) {
+        double base = 0.0;
+        if (rows <= 1) {
+            base = 10.5;
+        } else if (rows <= 16) {
+            base = 13.0 + 0.15 * static_cast<double>(rows);
+        } else {
+            base = (13.0 + 0.15 * 16.0) + 0.35 * static_cast<double>(rows - 16);
+        }
+        return (tp_size >= 2) ? (base * 0.62) : base;
+    }
     static constexpr double kRowCost[65] = {
         19.0, 20.5, 25.0, 27.8, 31.0, 34.0, 37.0, 39.8,
         42.5, 54.0, 58.0, 60.0, 62.0, 64.0, 66.0, 68.0,
@@ -645,8 +670,6 @@ inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1) {
     static constexpr double kRowCostTp2[9] = {
         12.0, 13.5, 15.8, 17.5, 19.0, 20.4, 21.8, 23.1, 24.4
     };
-    int rows = batch_size * L;
-    if (rows < 1) rows = 1;
     if (tp_size >= 2) {
         if (rows <= 8) return kRowCostTp2[rows];
         if (rows <= 64) return kRowCost[rows] * 0.62;
@@ -656,7 +679,11 @@ inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1) {
     return kRowCost[64] + static_cast<double>(rows - 64) * 0.45;
 }
 
-inline double vcap_draft_cost_ms(int batch_size) {
+inline double vcap_draft_cost_ms(int batch_size, bool dense_prior = false) {
+    if (dense_prior) {
+        if (batch_size <= 1) return 2.6;
+        return 2.6 + 0.2 * static_cast<double>(batch_size - 1);
+    }
     if (batch_size <= 1) return 2.0;
     if (batch_size == 2) return 2.2;
     if (batch_size <= 4) return 2.5;
@@ -665,25 +692,28 @@ inline double vcap_draft_cost_ms(int batch_size) {
     return 4.5;
 }
 
-inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) {
-    double draft_ms = vcap_draft_cost_ms(batch_size);
+inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1, bool dense_prior = false) {
+    double draft_ms = (dense_prior && L <= 1) ? 0.0 : vcap_draft_cost_ms(batch_size, dense_prior);
     double attn_ms = (max_seq_pos > 0)
         ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size) /
            static_cast<double>(std::max(1, tp_size)))
         : 0.0;
-    return vcap_verify_cost_ms(batch_size, L, tp_size) + draft_ms + attn_ms;
+    return vcap_verify_cost_ms(batch_size, L, tp_size, dense_prior) + draft_ms + attn_ms;
 }
 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
     double prior_scale_ = 1.0;
     uint32_t t1_probed_mask_ = 0u;
+    bool dense_prior_ = false;
 public:
-    explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
-        : tracker_(alpha) {}
+    explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha, bool dense_prior = false)
+        : tracker_(alpha), dense_prior_(dense_prior) {}
 
     double alpha() const { return tracker_.alpha(); }
     double prior_scale() const { return prior_scale_; }
+    bool dense_prior() const { return dense_prior_; }
+    void set_dense_prior(bool enabled) { dense_prior_ = enabled; }
     void reset() {
         tracker_.reset();
         prior_scale_ = 1.0;
@@ -714,13 +744,13 @@ public:
 
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size) * prior_scale_;
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size, dense_prior_) * prior_scale_;
         return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
     }
 
     double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size, dense_prior_);
         double prior = raw_prior * prior_scale_;
         double est = tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
         if (measured_ms > 0.0 && std::isfinite(measured_ms) && raw_prior > 0.0) {
@@ -743,7 +773,8 @@ inline int select_vcap_verify_k(
     int tp_size = 1,
     const VcapCostTracker* cost_tracker = nullptr,
     bool allow_bypass = false,
-    double bypass_overhead_ms = 0.0) {
+    double bypass_overhead_ms = 0.0,
+    bool dense_prior = false) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -779,7 +810,7 @@ inline int select_vcap_verify_k(
         }
         double cost_ms = cost_tracker
             ? cost_tracker->cost_ms(batch_size, k + 1, max_seq_pos, tp_size)
-            : vcap_prior_round_cost_ms(batch_size, k + 1, max_seq_pos, tp_size);
+            : vcap_prior_round_cost_ms(batch_size, k + 1, max_seq_pos, tp_size, dense_prior);
         double rate = expected_toks / cost_ms;
         if (rate > best_rate) {
             best_rate = rate;

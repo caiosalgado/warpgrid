@@ -521,11 +521,48 @@ inline int muse_glimmer_parse_coal256_pipe_mode(const char* env_val) {
     if (endp == p) return 0;
     while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
     if (*endp != '\0' || v <= 0) return 0;
-    return (v >= 3) ? 3 : static_cast<int>(v);
+    return 1;
 }
 
 inline bool muse_glimmer_parse_coal256_pipe(const char* env_val) {
     return muse_glimmer_parse_coal256_pipe_mode(env_val) > 0;
+}
+
+inline bool muse_glimmer_parse_coal256_v2(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline bool muse_glimmer_parse_verify_fast_epilogue(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline bool muse_glimmer_parse_vcap_dense_prior(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline constexpr int muse_glimmer_verify_splitk_tc_layer_splits(
+    int base_splits, bool is_sliding, bool layer_aware) {
+    if (base_splits <= 0) return 0;
+    if (layer_aware && is_sliding && base_splits > 16) return 16;
+    return base_splits;
+}
+
+inline constexpr bool muse_glimmer_ffn_w4a4_tc_eligible(
+    bool enabled, bool has_sm120_tc, int M, int D, int I) {
+    return enabled && has_sm120_tc && M >= 2 && M <= 16 &&
+           D > 0 && I > 0 && (D & 127) == 0 && (I & 127) == 0;
+}
+
+inline constexpr bool muse_glimmer_fused_lm_head_argmax_eligible(
+    bool enabled, int decode_lt_lm_head_min_b, int M, int V, int K,
+    float global_scale, float output_multiplier) {
+    return enabled && decode_lt_lm_head_min_b == 0 && M >= 2 && M <= 16 &&
+           V > 0 && K > 0 && (K & 255) == 0 &&
+           global_scale > 0.0f && output_multiplier > 0.0f;
 }
 
 inline int muse_glimmer_parse_decode_lt_lm_head_min_b(const char* env_val, int default_val = 4) {
@@ -748,8 +785,10 @@ struct MuseGlimmerDf2Opts {
     bool splitv_topk16 = false;   // WARPGRID_MG_DF2_SPLITV_TOPK16 (default 0 OFF)
     bool select_par = false;      // WARPGRID_MG_DF2_SELECT_PAR (default 0 OFF)
     bool tc_attn = false;         // WARPGRID_MG_DF2_TC_ATTN (default 0 OFF)
-    int coal256_pipe_mode = 0;    // WARPGRID_MG_COAL256_PIPE (default 0 OFF, 1/2/3 opt-in)
+    int coal256_pipe_mode = 0;    // WARPGRID_MG_COAL256_PIPE (default 0 OFF, 1 opt-in)
     bool coal256_pipe = false;    // coal256_pipe_mode > 0
+    bool coal256_v2 = false;      // WARPGRID_MG_COAL256_V2 (default 0 OFF)
+    bool verify_fast_epilogue = false; // WARPGRID_MG_VERIFY_FAST_EPILOGUE (default 0 OFF)
     bool fix_swa = false;         // WARPGRID_MG_DF2_FIX_SWA (default 0 OFF)
     bool fast_commit = false;     // WARPGRID_MG_DF2_FAST_COMMIT (default 0 OFF)
 };
@@ -761,7 +800,9 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     const char* tc_attn_env,
     const char* coal256_pipe_env,
     const char* fix_swa_env = nullptr,
-    const char* fast_commit_env = nullptr) {
+    const char* fast_commit_env = nullptr,
+    const char* coal256_v2_env = nullptr,
+    const char* verify_fast_epilogue_env = nullptr) {
     MuseGlimmerDf2Opts o{};
     o.full_vocab = muse_glimmer_parse_env_flag(full_vocab_env, false);
     o.splitv_topk16 = muse_glimmer_parse_env_flag(splitv_topk16_env, false);
@@ -769,6 +810,8 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     o.tc_attn = muse_glimmer_parse_df2_tc_attn(tc_attn_env);
     o.coal256_pipe_mode = muse_glimmer_parse_coal256_pipe_mode(coal256_pipe_env);
     o.coal256_pipe = (o.coal256_pipe_mode > 0);
+    o.coal256_v2 = muse_glimmer_parse_coal256_v2(coal256_v2_env);
+    o.verify_fast_epilogue = muse_glimmer_parse_verify_fast_epilogue(verify_fast_epilogue_env);
     o.fix_swa = muse_glimmer_parse_df2_fix_swa(fix_swa_env);
     o.fast_commit = muse_glimmer_parse_df2_fast_commit(fast_commit_env);
     return o;
@@ -782,7 +825,9 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_env() {
         std::getenv("WARPGRID_MG_DF2_TC_ATTN"),
         std::getenv("WARPGRID_MG_COAL256_PIPE"),
         std::getenv("WARPGRID_MG_DF2_FIX_SWA"),
-        std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"));
+        std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"),
+        std::getenv("WARPGRID_MG_COAL256_V2"),
+        std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"));
 }
 
 inline constexpr bool muse_glimmer_df2_use_full_vocab(

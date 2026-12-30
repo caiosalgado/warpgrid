@@ -64,6 +64,8 @@ public:
     bool loaded = false;
     bool use_cuda_graph = true;
     int coal256_pipe_mode = 0;
+    bool use_coal256_v2 = false;
+    bool use_verify_fast_epilogue = false;
     bool use_df2_tc_attn = false;
     bool use_full_vocab = false;
     bool use_splitv_topk16 = false;
@@ -86,6 +88,9 @@ public:
     int32_t* d_topk_part_i = nullptr;
     int topk_part_max_rows = 0;
     float* d_tc_splitk_scratch = nullptr;
+    size_t tc_splitk_scratch_floats = 0;
+    __half* d_a_half_scaled = nullptr;
+    __half* d_mlp_half_scaled = nullptr;
 
     ~MuseGlimmerDFlash2() = default;
 
@@ -114,7 +119,8 @@ public:
 
 private:
     MuseGlimmerDf2Nvfp4 load_nvfp4(SafetensorsFile& st, const std::string& prefix, int N, int K);
-    void nvfp4_linear(const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st);
+    void nvfp4_linear(const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st,
+                      const __half* pre_scaled_x = nullptr);
 };
 
 }

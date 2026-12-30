@@ -77,6 +77,7 @@ struct DFlash2CudaLoadOptions {
     int tp_size = 1;
     int tp_rank = 0;
     bool use_fast_commit = false;
+    bool use_rope_lut = false;
 };
 
 class DFlash2CudaEngine {
@@ -101,7 +102,9 @@ public:
     bool use_cuda_graph = true;
     bool use_fast_commit = false;
     bool use_commit_graph = false;
+    bool use_rope_lut = false;
     bool loaded = false;
+    float* d_rope_inv_freq = nullptr;
 
     __nv_bfloat16* df2_fc = nullptr;
     __nv_bfloat16* df2_hidden_norm = nullptr;

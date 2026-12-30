@@ -158,6 +158,7 @@ public:
     uint8_t* d_act_fp4 = nullptr;
     uint8_t* d_act_sc_swiz = nullptr;
     bool has_blackwell_tc = false;
+    bool has_sm120_tc = false;
     bool use_nvfp4_tc_prefill = false;
     bool use_nvfp4_tc_attn = false;
     int decode_lt_min_b = 8;
@@ -170,6 +171,10 @@ public:
     int common_prefix_pages = 0;
     bool use_cascade_prefix = true;
     int coal256_pipe_mode = 0;
+    bool use_coal256_v2 = false;
+    bool use_ffn_w4a4_tc = false;
+    bool use_verify_fast_epilogue = false;
+    bool use_vcap_dense_prior = false;
     int verify_splitk_tc_splits = 0;
     bool use_verify_argmax_par = false;
     bool use_df2_fast_commit = false;
@@ -242,7 +247,18 @@ public:
     int32_t* d_t1_argmax_i = nullptr;
     float* d_verify_argmax_v = nullptr;
     int32_t* d_verify_argmax_i = nullptr;
+    float* d_lm_argmax_part_v = nullptr;
+    int32_t* d_lm_argmax_part_i = nullptr;
+    float* d_rope_inv_freq = nullptr;
+    float rope_inv_freq_theta_ = 0.0f;
     float* d_tc_splitk_scratch = nullptr;
+    size_t tc_splitk_scratch_floats_ = 0;
+    __half* d_a_half_scaled = nullptr;
+    __half* d_mlp_half_scaled = nullptr;
+    uint8_t* d_ffn_x_fp4 = nullptr;
+    uint8_t* d_ffn_x_sc = nullptr;
+    uint8_t* d_ffn_act_fp4 = nullptr;
+    uint8_t* d_ffn_act_sc = nullptr;
     MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
@@ -580,14 +596,16 @@ private:
     void prewarm_verify_lm_head_lt_plan(int L);
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
-    void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
+    void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
+                     const __half* pre_scaled_x = nullptr);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);
     void collect_local_pp_taps(const std::vector<uint16_t>& local_taps, int num_rows, PpTapBundle& out);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
                             int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true,
-                            int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr);
+                            int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
+                            bool fused_greedy_argmax = false);
     void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,

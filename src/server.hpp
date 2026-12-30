@@ -752,6 +752,9 @@ class OpenAIServer : public HttpServerBase {
 #endif
 
         VcapCostTracker vcap_cost_tracker;
+        if (vcap_parse_dense_prior_flag(std::getenv("WARPGRID_MG_VCAP_DENSE_PRIOR"))) {
+            vcap_cost_tracker.set_dense_prior(true);
+        }
         int long_prompt_waits = 0;
 
         while (!stop_worker_) {

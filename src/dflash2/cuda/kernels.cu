@@ -254,7 +254,8 @@ __global__ void head_norm_rope_kernel(
     const int32_t* __restrict__ d_start_pos,
     float theta,
     float eps,
-    int use_rope) {
+    int use_rope,
+    const float* __restrict__ d_inv_freq) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -275,7 +276,7 @@ __global__ void head_norm_rope_kernel(
     }
     const int half = HD >> 1;
     if (d < half) {
-        const float freq = powf(theta, -2.0f * (float)d / (float)HD);
+        const float freq = d_inv_freq ? d_inv_freq[d] : powf(theta, -2.0f * (float)d / (float)HD);
         const float ang = (float)(sp + t) * freq;
         float s, c;
         sincosf(ang, &s, &c);
@@ -295,7 +296,8 @@ __global__ void head_norm_rope_batch_kernel(
     const int32_t* __restrict__ d_pos_arr,
     float theta,
     float eps,
-    int use_rope) {
+    int use_rope,
+    const float* __restrict__ d_inv_freq) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -316,7 +318,7 @@ __global__ void head_norm_rope_batch_kernel(
     }
     const int half = HD >> 1;
     if (d < half) {
-        const float freq = powf(theta, -2.0f * (float)d / (float)HD);
+        const float freq = d_inv_freq ? d_inv_freq[d] : powf(theta, -2.0f * (float)d / (float)HD);
         const float ang = (float)pos * freq;
         float s, c;
         sincosf(ang, &s, &c);
@@ -1734,9 +1736,10 @@ void launch_head_norm_rope(
     float theta,
     float eps,
     int use_rope,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const float* d_inv_freq) {
     head_norm_rope_kernel<<<dim3(T, H), HD, 0, stream>>>(
-        x, w, T, H, HD, start_pos, d_start_pos, theta, eps, use_rope);
+        x, w, T, H, HD, start_pos, d_start_pos, theta, eps, use_rope, d_inv_freq);
 }
 
 void launch_head_norm_rope_batch(
@@ -1749,9 +1752,10 @@ void launch_head_norm_rope_batch(
     float theta,
     float eps,
     int use_rope,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const float* d_inv_freq) {
     head_norm_rope_batch_kernel<<<dim3(T, H), HD, 0, stream>>>(
-        x, w, T, H, HD, d_pos_arr, theta, eps, use_rope);
+        x, w, T, H, HD, d_pos_arr, theta, eps, use_rope, d_inv_freq);
 }
 
 void launch_store_ring_kv(

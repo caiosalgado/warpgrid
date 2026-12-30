@@ -48417,7 +48417,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::muse_glimmer_parse_env_flag("1", false));
         EXPECT_TRUE(ink::muse_glimmer_parse_env_flag(" 2 ", false));
 
-        // 1. COAL256_PIPE ({0,1,2,3}) + DECODE_LT_LM_HEAD_MIN_B + strict opt_int_str
+        // 1. COAL256_PIPE ({0,1}) + Wave 3 opt-in flags + DECODE_LT_LM_HEAD_MIN_B + strict opt_int_str
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(nullptr), 0);
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(""), 0);
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("   "), 0);
@@ -48425,14 +48425,47 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("-1"), 0);
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("2x"), 0);
         EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("1"), 1);
-        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(" 2 "), 2);
-        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("3"), 3);
-        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("9"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(" 2 "), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("3"), 1);
         EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_pipe(nullptr));
         EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_pipe("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_coal256_pipe("1"));
         EXPECT_TRUE(ink::muse_glimmer_parse_coal256_pipe("2"));
-        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_pipe("3"));
+
+        // Wave 3 default-OFF parsers & eligibility guards
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("bad"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v2("1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_verify_fast_epilogue("1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_vcap_dense_prior("1"));
+
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, false), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, false, true), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(8, true, true), 8);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(0, true, true), 0);
+
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 16, 6656, 19968));
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 2, 6656, 9984));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(false, true, 16, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, false, 16, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 1, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 17, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 16, 6656, 19904)); // not 128-aligned
+
+        EXPECT_TRUE(ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(false, 0, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 4, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 1, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 16, 202048, 6656, -0.25f, 0.196f));
 
         EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b(nullptr, 4), 4);
         EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("", 4), 4);
@@ -48493,13 +48526,15 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!df2_off.fix_swa);
         EXPECT_TRUE(!df2_off.fast_commit);
 
-        const auto df2_on = ink::muse_glimmer_df2_opts_from_strings("1", "1", "1", "1", "2", "1", "1");
+        const auto df2_on = ink::muse_glimmer_df2_opts_from_strings("1", "1", "1", "1", "1", "1", "1", "1", "1");
         EXPECT_TRUE(df2_on.full_vocab);
         EXPECT_TRUE(df2_on.splitv_topk16);
         EXPECT_TRUE(df2_on.select_par);
         EXPECT_TRUE(df2_on.tc_attn);
-        EXPECT_EQ(df2_on.coal256_pipe_mode, 2);
+        EXPECT_EQ(df2_on.coal256_pipe_mode, 1);
         EXPECT_TRUE(df2_on.coal256_pipe);
+        EXPECT_TRUE(df2_on.coal256_v2);
+        EXPECT_TRUE(df2_on.verify_fast_epilogue);
         EXPECT_TRUE(df2_on.fix_swa);
         EXPECT_TRUE(df2_on.fast_commit);
 
@@ -48556,9 +48591,46 @@ int main(int argc, char** argv) {
     run_test("dflash2_muse_glimmer_c1_opts_defaults_and_full_vocab", []() {
         const auto o = ink::muse_glimmer_df2_opts_from_strings(nullptr, nullptr, nullptr, nullptr, nullptr);
         EXPECT_TRUE(!o.full_vocab && !o.splitv_topk16 && !o.select_par && !o.tc_attn &&
-                    !o.coal256_pipe && o.coal256_pipe_mode == 0 && !o.fix_swa && !o.fast_commit);
+                    !o.coal256_pipe && o.coal256_pipe_mode == 0 && !o.coal256_v2 &&
+                    !o.verify_fast_epilogue && !o.fix_swa && !o.fast_commit);
         EXPECT_TRUE(ink::muse_glimmer_df2_use_full_vocab(true, 202048, true, true));
         EXPECT_TRUE(ink::muse_glimmer_df2_tc_attn_eligible(16, 16, 32, 8, 128));
+    });
+    run_test("muse_glimmer_vcap_dense_prior_w3d", []() {
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag(nullptr));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag(""));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("0"));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("-1"));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("1x"));
+        EXPECT_TRUE(ink::vcap_parse_dense_prior_flag("1"));
+        EXPECT_TRUE(ink::vcap_parse_dense_prior_flag(" 1 "));
+
+        // Dense prior: T1 = 10.5, L=2..16 = 13.0 + 0.15*L, draft = 2.6 (no L=9 cliff!)
+        EXPECT_TRUE(std::fabs(ink::vcap_verify_cost_ms(1, 1, 1, true) - 10.5) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::vcap_draft_cost_ms(1, true) - 2.6) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::vcap_prior_round_cost_ms(1, 1, 0, 1, true) - 10.5) < 1e-9);
+        for (int L = 2; L <= 16; ++L) {
+            EXPECT_TRUE(std::fabs(ink::vcap_verify_cost_ms(1, L, 1, true) - (13.0 + 0.15 * L)) < 1e-9);
+            EXPECT_TRUE(std::fabs(ink::vcap_prior_round_cost_ms(1, L, 0, 1, true) - (13.0 + 0.15 * L + 2.6)) < 1e-9);
+        }
+        // Verify no bogus L=9 cliff in dense prior vs MoE prior
+        const double dense_step_8_9 = ink::vcap_verify_cost_ms(1, 9, 1, true) - ink::vcap_verify_cost_ms(1, 8, 1, true);
+        const double moe_step_8_9 = ink::vcap_verify_cost_ms(1, 9, 1, false) - ink::vcap_verify_cost_ms(1, 8, 1, false);
+        EXPECT_TRUE(std::fabs(dense_step_8_9 - 0.15) < 1e-9);
+        EXPECT_TRUE(moe_step_8_9 > 10.0);
+
+        // With moderately high draft confidences, dense prior does NOT stall at k=7 (L=8) cliff
+        float confs[15];
+        for (int j = 0; j < 15; ++j) confs[j] = 0.85f;
+        ink::VcapCostTracker moe_tracker;
+        ink::VcapCostTracker dense_tracker;
+        dense_tracker.set_dense_prior(true);
+        EXPECT_TRUE(!moe_tracker.dense_prior());
+        EXPECT_TRUE(dense_tracker.dense_prior());
+        const int k_moe = ink::select_vcap_verify_k(1, 15, 64, 1024, confs, 15, 0, 1, &moe_tracker);
+        const int k_dense = ink::select_vcap_verify_k(1, 15, 64, 1024, confs, 15, 0, 1, &dense_tracker);
+        EXPECT_TRUE(k_dense > k_moe);
+        EXPECT_TRUE(k_dense >= 12);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

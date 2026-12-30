@@ -26,7 +26,8 @@ void launch_mg_rmsnorm(
     int D,
     float eps,
     bool centered,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half* out_half_scaled = nullptr);
 
 void launch_mg_centered_rmsnorm_residual_add(
     const __nv_bfloat16* sub_out,
@@ -48,6 +49,15 @@ void launch_mg_post_norm_res_pre_norm(
     float post_eps,
     float next_eps,
     bool next_centered,
+    cudaStream_t stream,
+    __nv_bfloat16* aux_tap_out = nullptr,
+    __half* next_norm_half_scaled = nullptr);
+
+void launch_mg_bf16_to_scaled_half(
+    const __nv_bfloat16* src_bf16,
+    __half* dst_half,
+    int M,
+    int K,
     cudaStream_t stream);
 
 void launch_mg_nvfp4_gemv(
@@ -74,7 +84,11 @@ void launch_mg_nvfp4_gemv_qkvg(
     cudaStream_t stream,
     int pipe_mode = 0,
     int t1_gemv_fast = 0,
-    int sm_count = 188);
+    int sm_count = 188,
+    float* splitk_buf = nullptr,
+    size_t splitk_buf_floats = 0,
+    const __half* x_half_scaled = nullptr,
+    bool coal256_v2 = false);
 
 void launch_mg_nvfp4_gate_up_swiglu(
     const __nv_bfloat16* x,
@@ -87,7 +101,46 @@ void launch_mg_nvfp4_gate_up_swiglu(
     cudaStream_t stream,
     int pipe_mode = 0,
     int t1_gemv_fast = 0,
-    int sm_count = 188);
+    int sm_count = 188,
+    const __half* x_half_scaled = nullptr,
+    __half* out_half_scaled = nullptr,
+    bool coal256_v2 = false);
+
+void launch_mg_quant_bf16_to_nvfp4_rowwise(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
+    const __nv_bfloat16* x_bf16,
+    uint8_t* x_fp4_scratch,
+    uint8_t* x_sc_scratch,
+    const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg,
+    const uint8_t* wu_fp4, const uint8_t* wu_sc, float gsu,
+    uint8_t* act_fp4_out,
+    uint8_t* act_sc_out,
+    __nv_bfloat16* act_bf16_out,
+    int M,
+    int inter,
+    int K,
+    cudaStream_t stream);
+
+void launch_mg_nvfp4_w4a4_tc_gemm(
+    const uint8_t* x_fp4,
+    const uint8_t* x_sc,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float global_scale,
+    __nv_bfloat16* y_bf16,
+    float* splitk_buf,
+    size_t splitk_buf_floats,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream);
 
 void launch_mg_swiglu(
     const __nv_bfloat16* gate,
@@ -112,7 +165,8 @@ void launch_mg_qk_norm_rope_kv_write(
     float rope_theta,
     float eps,
     float qk_scale_factor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr);
 
 void launch_mg_qk_norm_rope_kv_write_batch(
     __nv_bfloat16* q,
@@ -129,7 +183,8 @@ void launch_mg_qk_norm_rope_kv_write_batch(
     float rope_theta,
     float eps,
     float qk_scale_factor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr);
 
 struct MuseGlimmerCudaAttnSplitkScratch {
     float* m = nullptr;
@@ -174,7 +229,8 @@ void launch_mg_attn_gated_verify_splitk_tc(
     int kv_cap,
     int sliding_window,
     int num_splits,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool pipe_kv = false);
 
 void launch_mg_df2_block_attn_splitk_tc(
     const __nv_bfloat16* q_blk,
@@ -224,7 +280,22 @@ void launch_mg_nvfp4_lm_head_softcap(
     cudaStream_t stream,
     int pipe_mode = 0,
     int t1_gemv_fast = 0,
-    int sm_count = 188);
+    int sm_count = 188,
+    const __half* x_half_scaled = nullptr,
+    bool coal256_v2 = false);
+
+void launch_mg_nvfp4_lm_head_argmax(
+    const __nv_bfloat16* x_bf16,
+    const __half* x_half_scaled,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float* d_part_v,
+    int32_t* d_part_i,
+    int32_t* d_out_ids,
+    int M,
+    int V,
+    int K,
+    cudaStream_t stream);
 
 void launch_mg_dequant_nvfp4_to_bf16(
     const uint8_t* w_fp4,
@@ -246,7 +317,10 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int K,
     cudaStream_t stream,
     float* splitk_buf = nullptr,
-    int pipe_mode = 0);
+    int pipe_mode = 0,
+    size_t splitk_buf_floats = 0,
+    const __half* x_half_scaled = nullptr,
+    bool coal256_v2 = false);
 
 void launch_mg_argmax_f32(
     const float* logits,
