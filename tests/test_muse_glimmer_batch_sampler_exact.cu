@@ -353,10 +353,25 @@ int main() {
     }
 
     // Verify 16 independent uniform draws per row to stress CDF boundaries!
+    // Check BOTH 16-CTA radix AND 192-CTA Split-V radix (when WARPGRID_MG_RADIX_SPLITV=1 or unconditionally)!
+    const char* sv_env = std::getenv("WARPGRID_MG_RADIX_SPLITV");
+    const bool only_splitv = (sv_env && std::atoi(sv_env) != 0);
+    ink::MgSampleSplitvScratch sv_scratch{};
+    sv_scratch.max_B = std::max(B, 64);
+    const size_t sv_cand_elems = (size_t)sv_scratch.max_B *
+                                 (size_t)ink::MgSampleSplitvScratch::kSplits *
+                                 (size_t)ink::MgSampleSplitvScratch::kPerSplitK;
+    CHECK_CUDA(cudaMalloc(&sv_scratch.cand_v, sv_cand_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&sv_scratch.cand_i, sv_cand_elems * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&sv_scratch.meta, (size_t)sv_scratch.max_B *
+                                                (size_t)ink::MgSampleSplitvScratch::kSplits *
+                                                sizeof(ink::MgSampleSplitvMeta)));
+
     int mismatches = 0;
     int unexpected_fallbacks = 0;
     int total_checks = 0;
     std::vector<int32_t> h_out(B);
+    std::vector<int32_t> h_out_sv(B);
 
     for (int draw = 0; draw < 16; ++draw) {
         for (int b = 0; b < B; ++b) {
@@ -370,30 +385,49 @@ int main() {
             }
         }
         CHECK_CUDA(cudaMemcpy(d_params, h_params.data(), h_params.size() * sizeof(ink::MgSampleRowParams), cudaMemcpyHostToDevice));
-        ink::launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, 0, true);
+        if (!only_splitv) {
+            ink::launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, 0, true, nullptr);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_CUDA(cudaMemcpy(h_out.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        ink::launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, 0, true, &sv_scratch);
         CHECK_CUDA(cudaDeviceSynchronize());
-        CHECK_CUDA(cudaMemcpy(h_out.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_out_sv.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
         for (int b = 0; b < B; ++b) {
             ++total_checks;
             const auto* dp = cases[b].dry.empty() ? nullptr : &cases[b].dry;
             const int32_t ref_tok = cpu_reference_sample(cases[b].logits.data(), V, h_params[b], dp);
-            const int32_t gpu_tok = h_out[b];
-            if (gpu_tok < 0) {
+            if (!only_splitv) {
+                const int32_t gpu_tok = h_out[b];
+                if (gpu_tok < 0) {
+                    if (cases[b].expect_no_fallback) {
+                        fprintf(stderr, "[FAIL] unexpected fallback on %s (draw=%d u=%.12f)\n",
+                                cases[b].name, draw, h_params[b].uniform_u);
+                        ++unexpected_fallbacks;
+                    }
+                } else if (gpu_tok != ref_tok) {
+                    fprintf(stderr, "[FAIL] mismatch on %s (draw=%d u=%.12f): gpu=%d ref=%d\n",
+                            cases[b].name, draw, h_params[b].uniform_u, gpu_tok, ref_tok);
+                    ++mismatches;
+                }
+            }
+            const int32_t sv_tok = h_out_sv[b];
+            if (sv_tok < 0) {
                 if (cases[b].expect_no_fallback) {
-                    fprintf(stderr, "[FAIL] unexpected fallback on %s (draw=%d u=%.12f)\n",
+                    fprintf(stderr, "[FAIL] SPLITV unexpected fallback on %s (draw=%d u=%.12f)\n",
                             cases[b].name, draw, h_params[b].uniform_u);
                     ++unexpected_fallbacks;
                 }
-            } else if (gpu_tok != ref_tok) {
-                fprintf(stderr, "[FAIL] mismatch on %s (draw=%d u=%.12f): gpu=%d ref=%d\n",
-                        cases[b].name, draw, h_params[b].uniform_u, gpu_tok, ref_tok);
+            } else if (sv_tok != ref_tok) {
+                fprintf(stderr, "[FAIL] SPLITV mismatch on %s (draw=%d u=%.12f): sv=%d ref=%d\n",
+                        cases[b].name, draw, h_params[b].uniform_u, sv_tok, ref_tok);
                 ++mismatches;
             }
         }
     }
 
-    printf("Parity checks: %d total, %d mismatches, %d unexpected_fallbacks\n",
+    printf("Parity checks (16-CTA + 192-CTA Split-V): %d total, %d mismatches, %d unexpected_fallbacks\n",
            total_checks, mismatches, unexpected_fallbacks);
 
     CHECK_CUDA(cudaFree(d_logits));
@@ -429,7 +463,8 @@ int main() {
         CHECK_CUDA(cudaMemcpy(d_bp, bparams.data(), bparams.size() * sizeof(ink::MgSampleRowParams), cudaMemcpyHostToDevice));
 
         // Warmup & verify zero fallbacks
-        ink::launch_mg_sample_f32_batch(d_bl, bench_B, V, d_bp, d_dt, d_dv, d_bo, 0, true);
+        const ink::MgSampleSplitvScratch* bench_sv = only_splitv ? &sv_scratch : nullptr;
+        ink::launch_mg_sample_f32_batch(d_bl, bench_B, V, d_bp, d_dt, d_dv, d_bo, 0, true, bench_sv);
         CHECK_CUDA(cudaDeviceSynchronize());
         std::vector<int32_t> bout(bench_B);
         CHECK_CUDA(cudaMemcpy(bout.data(), d_bo, (size_t)bench_B * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -444,13 +479,23 @@ int main() {
         constexpr int kIters = 100;
         CHECK_CUDA(cudaEventRecord(ev0, 0));
         for (int it = 0; it < kIters; ++it) {
-            ink::launch_mg_sample_f32_batch(d_bl, bench_B, V, d_bp, d_dt, d_dv, d_bo, 0, true);
+            ink::launch_mg_sample_f32_batch(d_bl, bench_B, V, d_bp, d_dt, d_dv, d_bo, 0, true, bench_sv);
         }
         CHECK_CUDA(cudaEventRecord(ev1, 0));
         CHECK_CUDA(cudaEventSynchronize(ev1));
         float gpu_ms = 0.0f;
         CHECK_CUDA(cudaEventElapsedTime(&gpu_ms, ev0, ev1));
         const double gpu_us = (double)gpu_ms * 1000.0 / (double)kIters;
+
+        CHECK_CUDA(cudaEventRecord(ev0, 0));
+        for (int it = 0; it < kIters; ++it) {
+            ink::launch_mg_sample_f32_batch(d_bl, bench_B, V, d_bp, d_dt, d_dv, d_bo, 0, true, &sv_scratch);
+        }
+        CHECK_CUDA(cudaEventRecord(ev1, 0));
+        CHECK_CUDA(cudaEventSynchronize(ev1));
+        float sv_ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&sv_ms, ev0, ev1));
+        const double sv_us = (double)sv_ms * 1000.0 / (double)kIters;
 
         auto t0 = std::chrono::steady_clock::now();
         int32_t cpu_sink = 0;
@@ -466,8 +511,8 @@ int main() {
         mismatches += incorrect;
         if (fb || incorrect) {
             fprintf(stderr, "[FAIL] B=%d unexpected fallbacks=%d mismatches=%d\n", bench_B, fb, incorrect);
-        } else if (!mismatches && !unexpected_fallbacks) printf("BENCH B=%2d V=%d spiky(Muse default): gpu=%.1f us (fallbacks=%d/%d) vs cpu_fallback=%.2f ms (%.1fx faster) [sink=%d]\n",
-               bench_B, V, gpu_us, fb, bench_B, cpu_ms, (cpu_ms * 1000.0) / gpu_us, cpu_sink);
+        } else if (!mismatches && !unexpected_fallbacks) printf("BENCH B=%2d V=%d spiky(Muse default): radix=%.1f us splitv=%.1f us (%.2fx) (fallbacks=%d/%d) vs cpu_fallback=%.2f ms [sink=%d]\n",
+               bench_B, V, gpu_us, sv_us, gpu_us / sv_us, fb, bench_B, cpu_ms, cpu_sink);
 
         CHECK_CUDA(cudaEventDestroy(ev0));
         CHECK_CUDA(cudaEventDestroy(ev1));
@@ -478,5 +523,8 @@ int main() {
         CHECK_CUDA(cudaFree(d_dv));
     }
 
+    CHECK_CUDA(cudaFree(sv_scratch.cand_v));
+    CHECK_CUDA(cudaFree(sv_scratch.cand_i));
+    CHECK_CUDA(cudaFree(sv_scratch.meta));
     return (mismatches == 0 && unexpected_fallbacks == 0) ? 0 : 1;
 }

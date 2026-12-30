@@ -38,7 +38,8 @@ struct MuseGlimmerNvfp4Weight {
     int N_pad = 0;
     int K = 0;
     float global_scale = 1.0f;
-    __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model
+    __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model unless resident_borrowed
+    bool resident_borrowed = false;
 };
 
 struct MuseGlimmerLayerWeightsCuda {
@@ -56,6 +57,7 @@ struct MuseGlimmerLayerWeightsCuda {
     MuseGlimmerNvfp4Weight v_proj;
     MuseGlimmerNvfp4Weight gate_proj;
     MuseGlimmerNvfp4Weight o_proj;
+    __nv_bfloat16* qkvg_resident = nullptr;  // contiguous [Nq+Nk+Nv+Ng, D] unscaled BF16 for nvfp4_ffn
 
     MuseGlimmerNvfp4Weight mlp_gate_proj;
     MuseGlimmerNvfp4Weight mlp_up_proj;
@@ -181,6 +183,8 @@ public:
     uint64_t batch_prefill_tokens = 0;
     int decode_lt_lm_head_min_b = 4;
     bool radix_sampler = false;
+    bool radix_splitv = false;
+    bool use_prefill_ragged = false;
     bool sampler_stats = false;
     uint64_t sampled_rows = 0;
     uint64_t radix_rows = 0;
@@ -312,6 +316,14 @@ public:
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
 
     MgSampleRowParams* d_sample_params = nullptr;
+    MgSampleSplitvScratch sample_splitv_scratch_{};
+    int32_t* d_pf_tok_off = nullptr;
+    int32_t* d_pf_lens = nullptr;
+    int32_t* d_pf_start_pos = nullptr;
+    int2* d_pf_tile_meta = nullptr;
+    int pf_tile_meta_cap_ = 0;
+    int32_t* h_pf_meta_pinned = nullptr;
+    int2* h_pf_tile_meta_pinned = nullptr;
     int32_t* d_dry_toks = nullptr;
     float* d_dry_vals = nullptr;
     size_t dry_buf_cap_ = 0;
@@ -657,7 +669,8 @@ private:
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
-                     const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false, int max_split_k = 4);
+                     const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false, int max_split_k = 4,
+                     bool force_coal256_v3 = false, int* out_unreduced_sk = nullptr);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);

@@ -91,4 +91,14 @@ constexpr bool mg_can_pack_nvfp4_ffn(bool requested, bool mlp,
     return end == total;
 }
 
+// Minimum token count for single-request (K=1) NVFP4 cuBLASLt FFN prefill:
+// lower from 256 to 128 under nvfp4 / nvfp4_ffn so 128..255-tok solo prompts avoid BF16 FFN dequant.
+constexpr int mg_prefill_mlp_nvfp4_min_t(MgBatchPrefillMode mode) {
+    return (mode == MgBatchPrefillMode::PackedNvfp4 || mode == MgBatchPrefillMode::Nvfp4Ffn) ? 128 : 256;
+}
+
+constexpr int mg_prefill_attn_nvfp4_min_t(MgBatchPrefillMode mode) {
+    return (mode == MgBatchPrefillMode::PackedNvfp4) ? 128 : 256;
+}
+
 } // namespace ink

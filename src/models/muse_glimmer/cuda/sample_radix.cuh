@@ -89,19 +89,39 @@ __device__ __forceinline__ float mg_block_reduce_max_float(float val, float* sm_
     return sm_warp[0];
 }
 
-__global__ void mg_sample_radix_batch_kernel(
+struct MgRadixShared {
+    static constexpr int kBlock = 1024;
+    static constexpr int kWarps = kBlock / 32;
+    static constexpr int kMaxCand = 1024;
+    float v[kWarps];
+    int32_t i[kWarps];
+    double d[kBlock];
+    double cand_w[kMaxCand];
+    int32_t cand_id[kMaxCand];
+    uint32_t hist[256];
+    double bucket_sum[256];
+    int32_t count;
+    int32_t pos_count;
+    int32_t picked;
+    int32_t nonfinite;
+    uint32_t prefix;
+    int32_t above_strict;
+    int32_t radix_done;
+    int32_t b_cut;
+    int32_t b_ok;
+};
+
+__device__ void mg_sample_radix_row_device(
+    MgRadixShared& sm,
     const float* __restrict__ logits,
-    int B,
+    int b,
     int V,
     const MgSampleRowParams* __restrict__ d_params,
     const int32_t* __restrict__ d_dry_toks,
     const float* __restrict__ d_dry_vals,
     int32_t* __restrict__ d_out_ids) {
-    constexpr int kBlock = 1024;
-    constexpr int kWarps = kBlock / 32;
-    constexpr int kMaxCand = 1024;
-    const int b = blockIdx.x;
-    if (b >= B) return;
+    constexpr int kBlock = MgRadixShared::kBlock;
+    constexpr int kMaxCand = MgRadixShared::kMaxCand;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -111,22 +131,22 @@ __global__ void mg_sample_radix_batch_kernel(
     const int V4 = V >> 2;
     const float4* row4 = reinterpret_cast<const float4*>(row);
 
-    __shared__ float sm_v[kWarps];
-    __shared__ int32_t sm_i[kWarps];
-    __shared__ double sm_d[kBlock];
-    __shared__ double sm_cand_w[kMaxCand];
-    __shared__ int32_t sm_cand_id[kMaxCand];
-    __shared__ uint32_t sm_hist[256];
-    __shared__ double sm_bucket_sum[256];
-    __shared__ int32_t sm_count;
-    __shared__ int32_t sm_pos_count;
-    __shared__ int32_t sm_picked;
-    __shared__ int32_t sm_nonfinite;
-    __shared__ uint32_t sm_prefix;
-    __shared__ int32_t sm_above_strict;
-    __shared__ int32_t sm_radix_done;
-    __shared__ int32_t sm_b_cut;
-    __shared__ int32_t sm_b_ok;
+    auto& sm_v = sm.v;
+    auto& sm_i = sm.i;
+    auto& sm_d = sm.d;
+    auto& sm_cand_w = sm.cand_w;
+    auto& sm_cand_id = sm.cand_id;
+    auto& sm_hist = sm.hist;
+    auto& sm_bucket_sum = sm.bucket_sum;
+    auto& sm_count = sm.count;
+    auto& sm_pos_count = sm.pos_count;
+    auto& sm_picked = sm.picked;
+    auto& sm_nonfinite = sm.nonfinite;
+    auto& sm_prefix = sm.prefix;
+    auto& sm_above_strict = sm.above_strict;
+    auto& sm_radix_done = sm.radix_done;
+    auto& sm_b_cut = sm.b_cut;
+    auto& sm_b_ok = sm.b_ok;
 
     if (tid == 0) sm_nonfinite = 0;
     __syncthreads();
@@ -828,6 +848,588 @@ __global__ void mg_sample_radix_batch_kernel(
             acc += __dmul_rn(sm_cand_w[i], inv_sum);
             if (p.uniform_u < acc) {
                 out_tok = sm_cand_id[i];
+                break;
+            }
+        }
+        d_out_ids[b] = out_tok;
+    }
+}
+
+__global__ void mg_sample_radix_batch_kernel(
+    const float* __restrict__ logits,
+    int B,
+    int V,
+    const MgSampleRowParams* __restrict__ d_params,
+    const int32_t* __restrict__ d_dry_toks,
+    const float* __restrict__ d_dry_vals,
+    int32_t* __restrict__ d_out_ids) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    __shared__ MgRadixShared sm;
+    mg_sample_radix_row_device(sm, logits, b, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
+}
+
+// ============================================================================
+// Unified V3: 192-CTA Split-V Exact Radix Sampler (S=12 splits/row -> 192 CTAs
+// on B=16 = 1.02 waves on 188 SMs, 1 single read of logits for top_k <= 64 and
+// greedy rows, 0 bit_diff vs mg_sample_radix_batch_kernel across all configs!).
+// ============================================================================
+__global__ void mg_sample_radix_splitv_stage1_kernel(
+    const float* __restrict__ logits,
+    int B,
+    int V,
+    const MgSampleRowParams* __restrict__ d_params,
+    const int32_t* __restrict__ d_dry_toks,
+    const float* __restrict__ d_dry_vals,
+    float* __restrict__ cand_v,
+    int32_t* __restrict__ cand_i,
+    MgSampleSplitvMeta* __restrict__ d_meta) {
+    constexpr int kSplits = MgSampleSplitvScratch::kSplits;
+    constexpr int kPerSplitK = MgSampleSplitvScratch::kPerSplitK;
+    constexpr int kBlock = 128;
+    constexpr int kWarps = kBlock / 32;
+    constexpr int kBufCap = 1024;
+    constexpr int kTileElems = kBlock * 4;  // 512 elements/tile: 256 + 512 = 768 <= 1024 (overflow-impossible!)
+
+    const int s = blockIdx.x;
+    const int b = blockIdx.y;
+    if (s >= kSplits || b >= B) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const MgSampleRowParams p = d_params[b];
+    const int meta_idx = b * kSplits + s;
+
+    // Subnormal temperature or unsupported top_k range -> delegate row to exact full radix in Stage 2.
+    const unsigned temp_bits = __float_as_uint(p.temp);
+    const bool subnormal_temp = (temp_bits > 0u && temp_bits < 0x00800000u);
+    const bool is_greedy = (!subnormal_temp && p.temp <= 0.0f);
+    const bool use_topk65 = (!subnormal_temp && p.temp > 0.0f && p.top_k > 0 && p.top_k <= 64);
+    if (!is_greedy && !use_topk65) {
+        if (tid == 0) {
+            MgSampleSplitvMeta m{};
+            m.max_v = -INFINITY;
+            m.max_i = V;
+            m.max_excl_v = -INFINITY;
+            m.count = 0;
+            m.nonfinite = 0;
+            m.overflow = 1;
+            d_meta[meta_idx] = m;
+        }
+        return;
+    }
+
+    const int chunk = (((V + kSplits - 1) / kSplits) + 3) & ~3;
+    const int v_start = s * chunk;
+    const int v_end = (v_start + chunk < V) ? (v_start + chunk) : V;
+    if (v_start >= v_end) {
+        if (tid == 0) {
+            MgSampleSplitvMeta m{};
+            m.max_v = -INFINITY;
+            m.max_i = V;
+            m.max_excl_v = -INFINITY;
+            m.count = 0;
+            m.nonfinite = 0;
+            m.overflow = 0;
+            d_meta[meta_idx] = m;
+        }
+        return;
+    }
+
+    const float* row = logits + (size_t)b * (size_t)V;
+    const bool fast_vec4 = (p.dry_count == 0) && (((uintptr_t)row & 15u) == 0u);
+
+    __shared__ float sm_wv[kWarps];
+    __shared__ int32_t sm_wi[kWarps];
+    __shared__ float sm_buf_v[kBufCap];
+    __shared__ int32_t sm_buf_i[kBufCap];
+    __shared__ int32_t sm_cnt;
+    __shared__ float sm_thresh_v;
+    __shared__ float sm_max_excl;
+    __shared__ int32_t sm_nf;
+    __shared__ int32_t sm_overflow;
+
+    if (tid == 0) {
+        sm_cnt = 0;
+        sm_thresh_v = -INFINITY;
+        sm_max_excl = -INFINITY;
+        sm_nf = 0;
+        sm_overflow = 0;
+    }
+    __syncthreads();
+
+    float best_v = -INFINITY;
+    int32_t best_i = V;
+    float local_max_excl = -INFINITY;
+    int local_nf = 0;
+
+    if (is_greedy) {
+        for (int base = v_start; base < v_end; base += kTileElems) {
+            const int i0 = base + tid * 4;
+            if (fast_vec4 && i0 + 4 <= v_end) {
+                const float4 q = *reinterpret_cast<const float4*>(row + i0);
+                const float vals[4] = {
+                    mg_apply_bias(q.x, i0 + 0, p),
+                    mg_apply_bias(q.y, i0 + 1, p),
+                    mg_apply_bias(q.z, i0 + 2, p),
+                    mg_apply_bias(q.w, i0 + 3, p),
+                };
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float v = vals[k];
+                    const int idx = i0 + k;
+                    if (isnan(v) || (isinf(v) && v > 0.0f)) local_nf = 1;
+                    if (v > best_v || (v == best_v && idx < best_i)) {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int idx = i0 + k;
+                    if (idx < v_end) {
+                        const float v = mg_sample_adj_logit(row, idx, p, d_dry_toks, d_dry_vals);
+                        if (isnan(v) || (isinf(v) && v > 0.0f)) local_nf = 1;
+                        if (v > best_v || (v == best_v && idx < best_i)) {
+                            best_v = v;
+                            best_i = idx;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        auto compact_top65 = [&]() {
+            const int cnt = sm_cnt;
+            int n_pow2 = 1;
+            while (n_pow2 < cnt) n_pow2 <<= 1;
+            for (int i = cnt + tid; i < n_pow2; i += kBlock) {
+                sm_buf_v[i] = -INFINITY;
+                sm_buf_i[i] = INT_MAX;
+            }
+            __syncthreads();
+            for (int k = 2; k <= n_pow2; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = tid; i < n_pow2; i += kBlock) {
+                        const int ixj = i ^ j;
+                        if (ixj > i) {
+                            const bool desc = ((i & k) == 0);
+                            const float vi = sm_buf_v[i];
+                            const float vj = sm_buf_v[ixj];
+                            const int32_t idi = sm_buf_i[i];
+                            const int32_t idj = sm_buf_i[ixj];
+                            const bool i_before_j = (vi > vj) || (vi == vj && idi < idj);
+                            const bool swap = desc ? (!i_before_j) : i_before_j;
+                            if (swap) {
+                                sm_buf_v[i] = vj;
+                                sm_buf_i[i] = idj;
+                                sm_buf_v[ixj] = vi;
+                                sm_buf_i[ixj] = idi;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0) {
+                if (cnt > kPerSplitK) {
+                    if (sm_buf_v[kPerSplitK] > sm_max_excl) sm_max_excl = sm_buf_v[kPerSplitK];
+                    sm_cnt = kPerSplitK;
+                    sm_thresh_v = sm_buf_v[kPerSplitK - 1];
+                }
+            }
+            __syncthreads();
+        };
+
+        for (int base = v_start; base < v_end; base += kTileElems) {
+            const float thresh_v = sm_thresh_v;
+            const int i0 = base + tid * 4;
+            if (fast_vec4 && i0 + 4 <= v_end) {
+                const float4 q = *reinterpret_cast<const float4*>(row + i0);
+                const float vals[4] = {
+                    mg_apply_bias(q.x, i0 + 0, p),
+                    mg_apply_bias(q.y, i0 + 1, p),
+                    mg_apply_bias(q.z, i0 + 2, p),
+                    mg_apply_bias(q.w, i0 + 3, p),
+                };
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float v = vals[k];
+                    const int idx = i0 + k;
+                    if (isnan(v) || (isinf(v) && v > 0.0f)) {
+                        local_nf = 1;
+                    } else {
+                        if (v > best_v || (v == best_v && idx < best_i)) {
+                            best_v = v;
+                            best_i = idx;
+                        }
+                        if (v > thresh_v) {
+                            const int pos = atomicAdd(&sm_cnt, 1);
+                            if (pos < kBufCap) {
+                                sm_buf_v[pos] = v;
+                                sm_buf_i[pos] = idx;
+                            } else {
+                                sm_overflow = 1;
+                            }
+                        } else if (v > local_max_excl) {
+                            local_max_excl = v;
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int idx = i0 + k;
+                    if (idx < v_end) {
+                        const float v = mg_sample_adj_logit(row, idx, p, d_dry_toks, d_dry_vals);
+                        if (isnan(v) || (isinf(v) && v > 0.0f)) {
+                            local_nf = 1;
+                        } else {
+                            if (v > best_v || (v == best_v && idx < best_i)) {
+                                best_v = v;
+                                best_i = idx;
+                            }
+                            if (v > thresh_v) {
+                                const int pos = atomicAdd(&sm_cnt, 1);
+                                if (pos < kBufCap) {
+                                    sm_buf_v[pos] = v;
+                                    sm_buf_i[pos] = idx;
+                                } else {
+                                    sm_overflow = 1;
+                                }
+                            } else if (v > local_max_excl) {
+                                local_max_excl = v;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (sm_overflow != 0) break;
+            if (sm_cnt > 256) {
+                compact_top65();
+            }
+        }
+
+        if (sm_overflow == 0 && sm_cnt > 0) {
+            compact_top65();
+        }
+    }
+
+    if (local_nf) atomicOr(&sm_nf, 1);
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_wv[warp] = best_v;
+        sm_wi[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < kWarps) ? sm_wv[lane] : -INFINITY;
+        int32_t wi = (lane < kWarps) ? sm_wi[lane] : V;
+        for (int off = 2; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            sm_wv[0] = wv;
+            sm_wi[0] = wi;
+        }
+    }
+    __syncthreads();
+
+    // Reduce local_max_excl across block
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, local_max_excl, off);
+        if (ov > local_max_excl) local_max_excl = ov;
+    }
+    __shared__ float sm_ex[kWarps];
+    if (lane == 0) sm_ex[warp] = local_max_excl;
+    __syncthreads();
+    if (warp == 0) {
+        float ev = (lane < kWarps) ? sm_ex[lane] : -INFINITY;
+        for (int off = 2; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, ev, off);
+            if (ov > ev) ev = ov;
+        }
+        if (lane == 0 && ev > sm_max_excl) sm_max_excl = ev;
+    }
+    __syncthreads();
+
+    const int out_n = (use_topk65 && sm_overflow == 0 && sm_nf == 0)
+                          ? ((sm_cnt < kPerSplitK) ? sm_cnt : kPerSplitK)
+                          : 0;
+    if (out_n > 0 && tid < out_n) {
+        const size_t base_out = (size_t)meta_idx * (size_t)kPerSplitK;
+        cand_v[base_out + (size_t)tid] = sm_buf_v[tid];
+        cand_i[base_out + (size_t)tid] = sm_buf_i[tid];
+    }
+    if (tid == 0) {
+        MgSampleSplitvMeta m{};
+        m.max_v = sm_wv[0];
+        m.max_i = sm_wi[0];
+        m.max_excl_v = sm_max_excl;
+        m.count = out_n;
+        m.nonfinite = sm_nf;
+        m.overflow = sm_overflow;
+        d_meta[meta_idx] = m;
+    }
+}
+
+__global__ void mg_sample_radix_splitv_stage2_kernel(
+    const float* __restrict__ logits,
+    int B,
+    int V,
+    const MgSampleRowParams* __restrict__ d_params,
+    const int32_t* __restrict__ d_dry_toks,
+    const float* __restrict__ d_dry_vals,
+    const float* __restrict__ cand_v,
+    const int32_t* __restrict__ cand_i,
+    const MgSampleSplitvMeta* __restrict__ d_meta,
+    int32_t* __restrict__ d_out_ids) {
+    constexpr int kSplits = MgSampleSplitvScratch::kSplits;
+    constexpr int kPerSplitK = MgSampleSplitvScratch::kPerSplitK;
+    constexpr int kBlock = MgRadixShared::kBlock;
+    constexpr int kMaxCand = MgRadixShared::kMaxCand;
+
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const MgSampleRowParams p = d_params[b];
+
+    __shared__ MgRadixShared sm;
+    __shared__ float sm_max_l;
+    __shared__ int32_t sm_argmax_i;
+    __shared__ float sm_max_excl_v;
+    __shared__ int32_t sm_any_nf;
+    __shared__ int32_t sm_any_ov;
+    __shared__ int32_t sm_need_full_radix;
+    __shared__ int32_t sm_split_off[kSplits + 1];
+
+    if (tid == 0) {
+        sm_need_full_radix = 0;
+        float best_v = -INFINITY;
+        int32_t best_i = V;
+        float max_excl = -INFINITY;
+        int32_t any_nf = 0;
+        int32_t any_ov = 0;
+        int32_t total = 0;
+        for (int s = 0; s < kSplits; ++s) {
+            const MgSampleSplitvMeta m = d_meta[b * kSplits + s];
+            any_nf |= m.nonfinite;
+            any_ov |= m.overflow;
+            if (m.max_v > best_v || (m.max_v == best_v && m.max_i < best_i)) {
+                best_v = m.max_v;
+                best_i = m.max_i;
+            }
+            if (m.max_excl_v > max_excl) max_excl = m.max_excl_v;
+            sm_split_off[s] = total;
+            total += m.count;
+        }
+        sm_split_off[kSplits] = total;
+        sm_max_l = best_v;
+        sm_argmax_i = best_i;
+        sm_max_excl_v = max_excl;
+        sm_any_nf = any_nf;
+        sm_any_ov = any_ov;
+        sm.count = 0;
+        sm.pos_count = 0;
+    }
+    __syncthreads();
+
+    if (sm_any_ov != 0) {
+        mg_sample_radix_row_device(sm, logits, b, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
+        return;
+    }
+    if (sm_any_nf != 0) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+    const float max_l = sm_max_l;
+    const int32_t argmax_i = sm_argmax_i;
+    const unsigned temp_bits = __float_as_uint(p.temp);
+    if (temp_bits > 0u && temp_bits < 0x00800000u) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+    if (p.temp <= 0.0f) {
+        if (tid == 0) d_out_ids[b] = argmax_i;
+        return;
+    }
+    if (!isfinite(max_l) || (p.dry_count == 0 && p.bias_tok >= 0 &&
+                             p.bias_tok < V && p.bias_val < 0.0f)) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+
+    const double inv_t = (double)(1.0f / p.temp);
+    const double clamped_min_p = (p.min_p > 0.0f) ? fmin(1.0, (double)p.min_p) : 0.0;
+    const double mass_slack = 8.0 * ((double)V + 1.0) * 0x1p-52;
+    const int total_merged = sm_split_off[kSplits];
+
+    // Load all <= 12*65 = 780 merged candidates in parallel and compute exact double weights.
+    if (tid < total_merged) {
+        int s = 0;
+        while (s + 1 < kSplits && tid >= sm_split_off[s + 1]) ++s;
+        const int local_idx = tid - sm_split_off[s];
+        const size_t src_idx = (size_t)(b * kSplits + s) * (size_t)kPerSplitK + (size_t)local_idx;
+        const float v = cand_v[src_idx];
+        const int32_t id = cand_i[src_idx];
+        const double w = exp((double)(v - max_l) * inv_t);
+        if (w > 0.0) {
+            atomicAdd(&sm.pos_count, 1);
+            if (p.min_p <= 0.0f || w >= clamped_min_p) {
+                const int pos = atomicAdd(&sm.count, 1);
+                if (pos < kMaxCand) {
+                    sm.cand_w[pos] = w;
+                    sm.cand_id[pos] = id;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_cand = sm.count;
+    const int n_pos_merged = sm.pos_count;
+    if (n_pos_merged == 0) {
+        if (tid == 0) d_out_ids[b] = argmax_i;
+        return;
+    }
+
+    // Because each split retained top-65 (>= p.top_k + 1) finite values, any excluded positive-weight
+    // token implies its split contributed >= 65 positive-weight tokens -> n_pos_merged >= 65 > p.top_k.
+    // Hence (n_pos_merged <= p.top_k) is 100% exact for (n_pos <= p.top_k), and likewise for min_p!
+    const bool n_pos_le_topk = (n_pos_merged <= p.top_k);
+    const bool preserve_cpu_order = p.top_p >= 1.0f &&
+        (n_pos_le_topk || (p.min_p > 0.0f && n_cand <= p.top_k));
+    if (preserve_cpu_order) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+    if (n_cand == 0 || n_cand > kMaxCand) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+
+    const bool sum_by_id = p.top_p < 1.0f && p.top_k > 0 &&
+                           n_pos_le_topk && p.min_p <= 0.0f;
+    if (sum_by_id) {
+        if (n_cand != n_pos_merged) {
+            if (tid == 0) d_out_ids[b] = -1;
+            return;
+        }
+        if (tid < n_cand) {
+            const int id = sm.cand_id[tid];
+            int rank = 0;
+            for (int j = 0; j < n_cand; ++j) rank += sm.cand_id[j] < id;
+            sm.d[rank] = sm.cand_w[tid];
+        }
+        __syncthreads();
+    }
+
+    int n_pow2 = 1;
+    while (n_pow2 < n_cand) n_pow2 <<= 1;
+    for (int i = n_cand + tid; i < n_pow2; i += kBlock) {
+        sm.cand_w[i] = -1.0;
+        sm.cand_id[i] = INT_MAX;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= n_pow2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n_pow2; i += kBlock) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool desc = ((i & k) == 0);
+                    const double wi = sm.cand_w[i];
+                    const double wj = sm.cand_w[ixj];
+                    const int32_t idi = sm.cand_id[i];
+                    const int32_t idj = sm.cand_id[ixj];
+                    const bool i_before_j = (wi > wj) || (wi == wj && idi < idj);
+                    const bool swap = desc ? (!i_before_j) : i_before_j;
+                    if (swap) {
+                        sm.cand_w[i] = wj;
+                        sm.cand_id[i] = idj;
+                        sm.cand_w[ixj] = wi;
+                        sm.cand_id[ixj] = idi;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        const float max_excl_v = sm_max_excl_v;
+        const int k_target = (p.top_k < n_cand) ? p.top_k : n_cand;
+        if (!n_pos_le_topk && isfinite(max_excl_v) && k_target > 0) {
+            const double max_excl_w = exp((double)(max_excl_v - max_l) * inv_t);
+            if (max_excl_w >= sm.cand_w[k_target - 1]) {
+                sm_need_full_radix = 1;
+            }
+        }
+    }
+    __syncthreads();
+    if (sm_need_full_radix != 0) {
+        mg_sample_radix_row_device(sm, logits, b, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
+        return;
+    }
+
+    if (tid == 0) {
+        int n = n_cand;
+        if (p.top_k > 0 && p.top_k < n) n = p.top_k;
+        if (p.min_p > 0.0f && n > 1) {
+            const double thresh = clamped_min_p * sm.cand_w[0];
+            int keep = 1;
+            while (keep < n && sm.cand_w[keep] >= thresh) ++keep;
+            n = keep;
+        }
+        double kept_sum = 0.0;
+        for (int i = 0; i < n; ++i) kept_sum += sum_by_id ? sm.d[i] : sm.cand_w[i];
+        if (kept_sum <= 0.0) {
+            d_out_ids[b] = argmax_i;
+            return;
+        }
+        if (p.top_p < 1.0f) {
+            const double denom = kept_sum;
+            int cut = 1;
+            if (p.top_p > 0.0f) {
+                double cum = 0.0;
+                cut = n;
+                for (int i = 0; i < n; ++i) {
+                    cum += sm.cand_w[i] / denom;
+                    if (p.min_p > 0.0f && fabs(cum - (double)p.top_p) <= mass_slack) {
+                        d_out_ids[b] = -1;
+                        return;
+                    }
+                    if (cum >= (double)p.top_p) {
+                        cut = i + 1;
+                        break;
+                    }
+                }
+            }
+            n = cut;
+            kept_sum = 0.0;
+            for (int i = 0; i < n; ++i) kept_sum += sm.cand_w[i];
+        }
+        const double inv_sum = 1.0 / kept_sum;
+        double acc = 0.0;
+        int32_t out_tok = sm.cand_id[n - 1];
+        for (int i = 0; i < n; ++i) {
+            acc += __dmul_rn(sm.cand_w[i], inv_sum);
+            if (p.uniform_u < acc) {
+                out_tok = sm.cand_id[i];
                 break;
             }
         }

@@ -77,6 +77,19 @@ inline bool batch_prefill_enabled_compat(const M& model) {
     return false;
 }
 
+inline int parse_prefill_coalesce_us(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 0;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 0;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 0;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0' || v <= 0) return 0;
+    return (v > 500000L) ? 500000 : static_cast<int>(v);
+}
+
 // Controls admission of whole short requests only. Never resize model buffers,
 // split a request or hold a lone arrival waiting for a batch.
 struct ExactPrefillPolicy {
@@ -899,6 +912,17 @@ class OpenAIServer : public HttpServerBase {
         if (group_policy.tokens || group_policy.yield)
             std::fprintf(stderr, "[warpgrid] exact prefill group_tokens=%d yield_decode=%d\n",
                          group_policy.tokens, int(group_policy.yield));
+        const int prefill_coalesce_us =
+            batch_prefill_enabled_compat(model_)
+                ? parse_prefill_coalesce_us(std::getenv("WARPGRID_MG_PREFILL_COALESCE_US"))
+                : 0;
+        const size_t prefill_coalesce_target = (size_t)std::max(
+            1, std::min(max_slots, batch_prefill_max_seqs_compat(model_) > 0
+                                       ? batch_prefill_max_seqs_compat(model_)
+                                       : max_slots));
+        if (prefill_coalesce_us > 0)
+            std::fprintf(stderr, "[warpgrid] prefill arrival coalesce_us=%d target=%zu\n",
+                         prefill_coalesce_us, prefill_coalesce_target);
 
         while (!stop_worker_) {
             {
@@ -970,6 +994,19 @@ class OpenAIServer : public HttpServerBase {
                                      static_cast<unsigned long long>(queued->req_id));
                 }
 #endif
+                if (prefill_coalesce_us > 0 && active.empty() && !pending_.empty() &&
+                    pending_.size() < prefill_coalesce_target) {
+                    const auto deadline = std::chrono::steady_clock::now() +
+                                          std::chrono::microseconds(prefill_coalesce_us);
+                    while (!stop_worker_ && pending_.size() < prefill_coalesce_target) {
+                        const size_t seen = pending_.size();
+                        if (std::chrono::steady_clock::now() >= deadline) break;
+                        sched_cv_.wait_until(lk, deadline, [&]() {
+                            return stop_worker_ || pending_.size() != seen;
+                        });
+                    }
+                    if (stop_worker_) break;
+                }
                 prune_cancelled_pending_locked(pending_);
                 const bool pc_enabled = (model_.num_snapshots > 0 && model_.num_kv_blocks > 0);
                 const bool is_draining = draining_.load(std::memory_order_acquire);

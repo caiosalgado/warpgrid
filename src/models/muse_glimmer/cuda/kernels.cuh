@@ -53,6 +53,25 @@ void launch_mg_post_norm_res_pre_norm(
     __nv_bfloat16* aux_tap_out = nullptr,
     __half* next_norm_half_scaled = nullptr);
 
+void launch_mg_post_norm_res_pre_norm_splitk(
+    const float* splitk_buf,
+    int split_k,
+    float out_scale,
+    const __nv_bfloat16* post_w,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* next_w,
+    __nv_bfloat16* next_norm_out,
+    int rows,
+    int D,
+    float post_eps,
+    float next_eps,
+    bool next_centered,
+    cudaStream_t stream,
+    __nv_bfloat16* aux_tap_out = nullptr,
+    __half* next_norm_half_scaled = nullptr);
+
+void launch_mg_init_v3_carveout();
+
 void launch_mg_bf16_to_scaled_half(
     const __nv_bfloat16* src_bf16,
     __half* dst_half,
@@ -88,7 +107,8 @@ void launch_mg_nvfp4_gemv_qkvg(
     float* splitk_buf = nullptr,
     size_t splitk_buf_floats = 0,
     const __half* x_half_scaled = nullptr,
-    bool coal256_v2 = false);
+    bool coal256_v2 = false,
+    bool coal256_v3 = false);
 
 void launch_mg_nvfp4_gate_up_swiglu(
     const __nv_bfloat16* x,
@@ -106,7 +126,8 @@ void launch_mg_nvfp4_gate_up_swiglu(
     __half* out_half_scaled = nullptr,
     bool coal256_v2 = false,
     float* gate_up_splitk_buf = nullptr,
-    size_t gate_up_splitk_floats = 0);
+    size_t gate_up_splitk_floats = 0,
+    bool coal256_v3 = false);
 
 void launch_mg_nvfp4_gate_up_swiglu_quant_nvfp4_swiz(
     const __half* x_half_scaled,
@@ -304,7 +325,8 @@ void launch_mg_nvfp4_lm_head_softcap(
     int t1_gemv_fast = 0,
     int sm_count = 188,
     const __half* x_half_scaled = nullptr,
-    bool coal256_v2 = false);
+    bool coal256_v2 = false,
+    bool coal256_v3 = false);
 
 void launch_mg_nvfp4_lm_head_argmax(
     const __nv_bfloat16* x_bf16,
@@ -317,7 +339,8 @@ void launch_mg_nvfp4_lm_head_argmax(
     int M,
     int V,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool coal256_v3 = false);
 
 void launch_mg_dequant_nvfp4_to_bf16(
     const uint8_t* w_fp4,
@@ -343,7 +366,9 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     size_t splitk_buf_floats = 0,
     const __half* x_half_scaled = nullptr,
     bool coal256_v2 = false,
-    int max_split_k = 4);
+    int max_split_k = 4,
+    bool coal256_v3 = false,
+    int* out_unreduced_sk = nullptr);
 
 void launch_mg_argmax_f32(
     const float* logits,
@@ -393,6 +418,24 @@ struct MgSampleRowParams {
     int32_t dry_count;
 };
 
+struct MgSampleSplitvMeta {
+    float max_v;
+    int32_t max_i;
+    float max_excl_v;
+    int32_t count;
+    int32_t nonfinite;
+    int32_t overflow;
+};
+
+struct MgSampleSplitvScratch {
+    static constexpr int kSplits = 12;
+    static constexpr int kPerSplitK = 65;
+    float* cand_v = nullptr;            // [max_B * kSplits * kPerSplitK]
+    int32_t* cand_i = nullptr;          // [max_B * kSplits * kPerSplitK]
+    MgSampleSplitvMeta* meta = nullptr; // [max_B * kSplits]
+    int max_B = 0;
+};
+
 void launch_mg_sample_f32_batch(
     const float* logits,
     int B,
@@ -401,7 +444,9 @@ void launch_mg_sample_f32_batch(
     const int32_t* d_dry_toks,
     const float* d_dry_vals,
     int32_t* d_out_ids,
-    cudaStream_t stream, bool radix = false);
+    cudaStream_t stream,
+    bool radix = false,
+    const MgSampleSplitvScratch* splitv = nullptr);
 
 void launch_mg_gather_kv_ptrs(
     const int32_t* d_batch_slots,
@@ -654,5 +699,52 @@ void launch_mg_pinforge_attn_gated_batch(
     int prefix_splits,
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk);
+
+void launch_mg_qk_norm_rope_kv_write_ragged(
+    __nv_bfloat16* q,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* const* d_k_caches,
+    __nv_bfloat16* const* d_v_caches,
+    const int32_t* d_tok_off,
+    const int32_t* d_lens,
+    const int32_t* d_start_pos,
+    int K_reqs,
+    int T_total,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float rope_theta,
+    float eps,
+    float qk_scale_factor,
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr);
+
+void launch_mg_attn_gated_prefill_tc_ragged(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* const* d_k_caches,
+    __nv_bfloat16* const* d_v_caches,
+    __nv_bfloat16* out,
+    const int32_t* d_tok_off,
+    const int32_t* d_lens,
+    const int32_t* d_start_pos,
+    const int2* d_tile_meta,
+    int total_q_tiles,
+    int Hq,
+    int Hkv,
+    int kv_cap,
+    int sliding_window,
+    cudaStream_t stream);
+
+void launch_mg_split_qkvg_scale_bf16(
+    const __nv_bfloat16* qkvg_in,
+    __nv_bfloat16* yq, float scale_q, int Nq,
+    __nv_bfloat16* yk, float scale_k, int Nk,
+    __nv_bfloat16* yv, float scale_v, int Nv,
+    __nv_bfloat16* yg, float scale_g, int Ng,
+    int T,
+    cudaStream_t stream);
 
 }
