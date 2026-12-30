@@ -50327,6 +50327,44 @@ int main(int argc, char** argv) {
             if (!std::isnan(o_r)) EXPECT_EQ(f32_bits(o_r), f32_bits(o_o));
         }
     });
+    run_test("muse_glimmer_w4a4_tc_batch_decode_modes_and_eligibility", []() {
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("1x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("2"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("3"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("4"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("9"), 4);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("2"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("3"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("4"));
+
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(3, true, 16, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(1, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, false, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 1, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 17, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 4096, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4000));
+
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(2, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, false, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 1, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6600, 4096, 256));
+
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(3, true, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, false, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 1, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6528));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

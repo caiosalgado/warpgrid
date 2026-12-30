@@ -66,7 +66,9 @@ void launch_mg_post_norm_res_pre_norm(
     int M_s_pad = 0,
     const int32_t* d_real_rows = nullptr,
     bool last_row_only = false,
-    bool swiz_fast = false);
+    bool swiz_fast = false,
+    uint8_t* next_norm_row_fp4 = nullptr,
+    uint8_t* next_norm_row_sc = nullptr);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -83,7 +85,9 @@ void launch_mg_post_norm_res_pre_norm_splitk(
     bool next_centered,
     cudaStream_t stream,
     __nv_bfloat16* aux_tap_out = nullptr,
-    __half* next_norm_half_scaled = nullptr);
+    __half* next_norm_half_scaled = nullptr,
+    uint8_t* next_norm_fp4 = nullptr,
+    uint8_t* next_norm_sc = nullptr);
 
 void launch_mg_init_v3_carveout();
 
@@ -194,6 +198,34 @@ void launch_mg_nvfp4_w4a4_tc_gemm(
     size_t splitk_buf_floats,
     int M,
     int N,
+    int K,
+    cudaStream_t stream,
+    int* unreduced_sk_out = nullptr);
+
+void launch_mg_nvfp4_qkvg_w4a4_tc(
+    const uint8_t* x_fp4,
+    const uint8_t* x_sc,
+    const uint8_t* wq_fp4, const uint8_t* wq_sc, float gsq, int Qdim, __nv_bfloat16* q_out,
+    const uint8_t* wk_fp4, const uint8_t* wk_sc, float gsk, int KVdim, __nv_bfloat16* k_out,
+    const uint8_t* wv_fp4, const uint8_t* wv_sc, float gsv, int Vdim, __nv_bfloat16* v_out,
+    const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg, int Gdim, __nv_bfloat16* g_out,
+    float* splitk_buf,
+    size_t splitk_buf_floats,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+void launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
+    const uint8_t* x_fp4,
+    const uint8_t* x_sc,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float global_scale,
+    float output_multiplier,
+    float softcap,
+    float* logits_out,
+    int M,
+    int V,
     int K,
     cudaStream_t stream);
 
@@ -335,7 +367,10 @@ void launch_mg_attn_gated_batch(
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
     int batch_attn_fast = 0,
     int sm_count = 188,
-    __half* out_half_scaled = nullptr);
+    __half* out_half_scaled = nullptr,
+    uint8_t* out_fp4 = nullptr,
+    uint8_t* out_sc = nullptr,
+    bool* wrote_fp4_out = nullptr);
 
 void launch_mg_nvfp4_lm_head_softcap(
     const __nv_bfloat16* x,

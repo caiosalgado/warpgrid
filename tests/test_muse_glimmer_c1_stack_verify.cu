@@ -1056,8 +1056,172 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
         REQUIRE(cos_ffn_e2e_sk2 > 0.9999);
         REQUIRE(graph_diffs == 0);
 
-        printf("[PASS] W4C FFN_W4A4_TC multi-warp (M=%d, BN_WARPS=4/6 sm_120a m16n8k64): gate_up cos=%.5f (SK2=%.6f), "
-               "down SK1/SK4 cos=%.5f/%.5f, FFN e2e cos=%.5f (SK2=%.5f), CUDA Graph=0 bit_diff\n",
+        // 4. Verify fused SK=4 unreduced_sk_out + launch_mg_post_norm_res_pre_norm_splitk == 0 bit_diff vs unfused
+        //    (using 8-aligned N_al = D = 512 so the test always executes) AND inline NVFP4 quant == 0 bit_diff
+        {
+            const int N_al = D; // 512 (multiple of 16 -> exercises both SK=4 fused PostNorm and inline NVFP4 quant)
+            std::vector<uint8_t> wal_f, wal_s;
+            rand_nvfp4(N_al, I, rng, wal_f, wal_s);
+            auto* dwal_f = dev_alloc_copy(wal_f);
+            auto* dwal_s = dev_alloc_copy(wal_s);
+            auto h_pw = rand_bf16(N_al, rng, 0.25f);
+            auto h_nw = rand_bf16(N_al, rng, 0.25f);
+            auto h_res = rand_bf16((size_t)M * N_al, rng, 0.35f);
+            auto* d_pw = dev_alloc_copy(h_pw);
+            auto* d_nw = dev_alloc_copy(h_nw);
+            auto* d_res_ref = dev_alloc_copy(h_res);
+            auto* d_res_fus = dev_alloc_copy(h_res);
+            __nv_bfloat16 *d_al_bf16 = nullptr, *d_nr_ref = nullptr, *d_nr_fus = nullptr;
+            uint8_t *d_fp4_ref = nullptr, *d_sc_ref = nullptr, *d_fp4_fus = nullptr, *d_sc_fus = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_al_bf16, (size_t)M * N_al * 2));
+            CHECK_CUDA(cudaMalloc(&d_nr_ref, (size_t)M * N_al * 2));
+            CHECK_CUDA(cudaMalloc(&d_nr_fus, (size_t)M * N_al * 2));
+            CHECK_CUDA(cudaMalloc(&d_fp4_ref, (size_t)M * (N_al / 2)));
+            CHECK_CUDA(cudaMalloc(&d_sc_ref, (size_t)M * (N_al / 16)));
+            CHECK_CUDA(cudaMalloc(&d_fp4_fus, (size_t)M * (N_al / 2)));
+            CHECK_CUDA(cudaMalloc(&d_sc_fus, (size_t)M * (N_al / 16)));
+
+            // Unfused reference: SK=4 reduce into d_al_bf16 -> post_norm_res_pre_norm -> standalone quant
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                dact_fp4, dact_sc, dwal_f, dwal_s, gsd, d_al_bf16, d_sk_buf, sk_floats, M, N_al, I, st);
+            ink::launch_mg_post_norm_res_pre_norm(
+                d_al_bf16, d_pw, d_res_ref, d_nw, d_nr_ref, M, N_al, 1e-8f, 1e-5f, true, st);
+            ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_nr_ref, d_fp4_ref, d_sc_ref, M, N_al, st);
+
+            // Fused path: unreduced SK=4 -> post_norm_res_pre_norm_splitk with out_scale=gsd AND inline NVFP4 quant
+            int unred_sk = 0;
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                dact_fp4, dact_sc, dwal_f, dwal_s, gsd, nullptr, d_sk_buf, sk_floats, M, N_al, I, st, &unred_sk);
+            REQUIRE(unred_sk == 4);
+            ink::launch_mg_post_norm_res_pre_norm_splitk(
+                d_sk_buf, unred_sk, gsd, d_pw, d_res_fus, d_nw, d_nr_fus, M, N_al, 1e-8f, 1e-5f, true, st,
+                nullptr, nullptr, d_fp4_fus, d_sc_fus);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> h_r0((size_t)M * N_al), h_r1((size_t)M * N_al);
+            std::vector<__nv_bfloat16> h_n0((size_t)M * N_al), h_n1((size_t)M * N_al);
+            std::vector<uint8_t> hf0((size_t)M * (N_al / 2)), hf1((size_t)M * (N_al / 2));
+            std::vector<uint8_t> hs0((size_t)M * (N_al / 16)), hs1((size_t)M * (N_al / 16));
+            CHECK_CUDA(cudaMemcpy(h_r0.data(), d_res_ref, h_r0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_r1.data(), d_res_fus, h_r1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_n0.data(), d_nr_ref, h_n0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_n1.data(), d_nr_fus, h_n1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hf0.data(), d_fp4_ref, hf0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs0.data(), d_sc_ref, hs0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
+            REQUIRE(count_bf16_bit_diffs(h_r0, h_r1) == 0);
+            REQUIRE(count_bf16_bit_diffs(h_n0, h_n1) == 0);
+            REQUIRE(hf0 == hf1);
+            REQUIRE(hs0 == hs1);
+
+            // Also verify non-splitk launch_mg_post_norm_res_pre_norm inline NVFP4 quant with nullptr next_norm_out
+            CHECK_CUDA(cudaMemcpy(d_res_fus, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemsetAsync(d_fp4_fus, 0, hf1.size(), st));
+            CHECK_CUDA(cudaMemsetAsync(d_sc_fus, 0, hs1.size(), st));
+            ink::launch_mg_post_norm_res_pre_norm(
+                d_al_bf16, d_pw, d_res_fus, d_nw, nullptr, M, N_al, 1e-8f, 1e-5f, true, st,
+                nullptr, nullptr, d_fp4_fus, d_sc_fus);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
+            REQUIRE(hf0 == hf1);
+            REQUIRE(hs0 == hs1);
+
+            cudaFree(dwal_f); cudaFree(dwal_s);
+            cudaFree(d_pw); cudaFree(d_nw);
+            cudaFree(d_res_ref); cudaFree(d_res_fus);
+            cudaFree(d_al_bf16); cudaFree(d_nr_ref); cudaFree(d_nr_fus);
+            cudaFree(d_fp4_ref); cudaFree(d_sc_ref); cudaFree(d_fp4_fus); cudaFree(d_sc_fus);
+        }
+
+        // 5. Verify fused QKVG COAL256 (0 bit_diff vs 4x SK=1 gemm) and fused lm_head+softcap COAL256 vs FP32 ref
+        {
+            const int Qdim = 256;
+            const int KVdim = 140; // non-multiple of 32 (BN=32) -> exercises partial/OOB warp tails
+            const int V_lm = 516;  // non-multiple of 48 (BN=48) -> exercises partial/OOB warp tails
+            std::vector<uint8_t> wq_f, wq_s, wk_f, wk_s, wv_f, wv_s, wgt_f, wgt_s, wlm_f, wlm_s;
+            rand_nvfp4(Qdim, D, rng, wq_f, wq_s);
+            rand_nvfp4(KVdim, D, rng, wk_f, wk_s);
+            rand_nvfp4(KVdim, D, rng, wv_f, wv_s);
+            rand_nvfp4(Qdim, D, rng, wgt_f, wgt_s);
+            rand_nvfp4(V_lm, D, rng, wlm_f, wlm_s);
+            auto* dwq_f = dev_alloc_copy(wq_f); auto* dwq_s = dev_alloc_copy(wq_s);
+            auto* dwk_f = dev_alloc_copy(wk_f); auto* dwk_s = dev_alloc_copy(wk_s);
+            auto* dwv_f = dev_alloc_copy(wv_f); auto* dwv_s = dev_alloc_copy(wv_s);
+            auto* dwgt_f = dev_alloc_copy(wgt_f); auto* dwgt_s = dev_alloc_copy(wgt_s);
+            auto* dwlm_f = dev_alloc_copy(wlm_f); auto* dwlm_s = dev_alloc_copy(wlm_s);
+
+            __nv_bfloat16 *dq_ref = nullptr, *dk_ref = nullptr, *dv_ref = nullptr, *dgt_ref = nullptr;
+            __nv_bfloat16 *dq_fus = nullptr, *dk_fus = nullptr, *dv_fus = nullptr, *dgt_fus = nullptr;
+            float* d_logits = nullptr;
+            CHECK_CUDA(cudaMalloc(&dq_ref, (size_t)M * Qdim * 2));
+            CHECK_CUDA(cudaMalloc(&dk_ref, (size_t)M * KVdim * 2));
+            CHECK_CUDA(cudaMalloc(&dv_ref, (size_t)M * KVdim * 2));
+            CHECK_CUDA(cudaMalloc(&dgt_ref, (size_t)M * Qdim * 2));
+            CHECK_CUDA(cudaMalloc(&dq_fus, (size_t)M * Qdim * 2));
+            CHECK_CUDA(cudaMalloc(&dk_fus, (size_t)M * KVdim * 2));
+            CHECK_CUDA(cudaMalloc(&dv_fus, (size_t)M * KVdim * 2));
+            CHECK_CUDA(cudaMalloc(&dgt_fus, (size_t)M * Qdim * 2));
+            CHECK_CUDA(cudaMalloc(&d_logits, (size_t)M * V_lm * sizeof(float)));
+
+            ink::launch_mg_quant_bf16_to_nvfp4_rowwise(dx, dx_fp4, dx_sc, M, D, st);
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(dx_fp4, dx_sc, dwq_f, dwq_s, 0.21f, dq_ref, nullptr, 0, M, Qdim, D, st);
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(dx_fp4, dx_sc, dwk_f, dwk_s, 0.19f, dk_ref, nullptr, 0, M, KVdim, D, st);
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(dx_fp4, dx_sc, dwv_f, dwv_s, 0.23f, dv_ref, nullptr, 0, M, KVdim, D, st);
+            ink::launch_mg_nvfp4_w4a4_tc_gemm(dx_fp4, dx_sc, dwgt_f, dwgt_s, 0.17f, dgt_ref, nullptr, 0, M, Qdim, D, st);
+
+            ink::launch_mg_nvfp4_qkvg_w4a4_tc(
+                dx_fp4, dx_sc,
+                dwq_f, dwq_s, 0.21f, Qdim, dq_fus,
+                dwk_f, dwk_s, 0.19f, KVdim, dk_fus,
+                dwv_f, dwv_s, 0.23f, KVdim, dv_fus,
+                dwgt_f, dwgt_s, 0.17f, Qdim, dgt_fus,
+                nullptr, 0, M, D, st);
+
+            const float lm_gs = 0.20f;
+            const float out_mult = 0.5f;
+            const float softcap = 30.0f;
+            ink::launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
+                dx_fp4, dx_sc, dwlm_f, dwlm_s, lm_gs, out_mult, softcap, d_logits, M, V_lm, D, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            auto check_eq_bf16 = [](const __nv_bfloat16* da, const __nv_bfloat16* db, size_t n) {
+                std::vector<__nv_bfloat16> ha(n), hb(n);
+                CHECK_CUDA(cudaMemcpy(ha.data(), da, n * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hb.data(), db, n * 2, cudaMemcpyDeviceToHost));
+                REQUIRE(count_bf16_bit_diffs(ha, hb) == 0);
+            };
+            check_eq_bf16(dq_ref, dq_fus, (size_t)M * Qdim);
+            check_eq_bf16(dk_ref, dk_fus, (size_t)M * KVdim);
+            check_eq_bf16(dv_ref, dv_fus, (size_t)M * KVdim);
+            check_eq_bf16(dgt_ref, dgt_fus, (size_t)M * Qdim);
+
+            auto ref_lm_raw = cpu_nvfp4_gemm_f32(hx, wlm_f, wlm_s, lm_gs, M, V_lm, D);
+            std::vector<float> ref_lm(ref_lm_raw.size()), got_lm(ref_lm_raw.size());
+            for (size_t i = 0; i < ref_lm.size(); ++i) {
+                ref_lm[i] = softcap * std::tanh(ref_lm_raw[i] * (out_mult / softcap));
+            }
+            CHECK_CUDA(cudaMemcpy(got_lm.data(), d_logits, got_lm.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < ref_lm.size(); ++i) {
+                dot += (double)ref_lm[i] * (double)got_lm[i];
+                na += (double)ref_lm[i] * (double)ref_lm[i];
+                nb += (double)got_lm[i] * (double)got_lm[i];
+            }
+            const double cos_lm = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+            REQUIRE(cos_lm > 0.985);
+
+            cudaFree(dwq_f); cudaFree(dwq_s); cudaFree(dwk_f); cudaFree(dwk_s);
+            cudaFree(dwv_f); cudaFree(dwv_s); cudaFree(dwgt_f); cudaFree(dwgt_s);
+            cudaFree(dwlm_f); cudaFree(dwlm_s);
+            cudaFree(dq_ref); cudaFree(dk_ref); cudaFree(dv_ref); cudaFree(dgt_ref);
+            cudaFree(dq_fus); cudaFree(dk_fus); cudaFree(dv_fus); cudaFree(dgt_fus);
+            cudaFree(d_logits);
+        }
+
+        printf("[PASS] W4C FFN_W4A4_TC multi-warp (M=%d, COAL256 K=256 sm_120a m16n8k64): gate_up cos=%.5f (SK2=%.6f), "
+               "down SK1/SK4 cos=%.5f/%.5f, FFN e2e cos=%.5f (SK2=%.5f), CUDA Graph=0 bit_diff, fused SK4 PostNorm=0 bit_diff, QKVG=0 bit_diff, lm_head OK\n",
                M, cos_swiglu, cos_swiglu_sk2, cos_down_sk1, cos_down_sk4, cos_ffn_e2e, cos_ffn_e2e_sk2);
 
         CHECK_CUDA(cudaGraphExecDestroy(exec));
@@ -1566,6 +1730,37 @@ void test_gqa16_splitk_tc_attn(cudaStream_t st, std::mt19937& rng) {
                 REQUIRE(count_bf16_bit_diffs(h_eager, h_gr) == 0);
             }
             CHECK_CUDA(cudaGraphExecDestroy(exec));
+
+            // Verify inline NVFP4 quant inside mg_attn_gated_splitk_merge_kernel is bit-identical to standalone quant (sm_120+)
+            int dev = 0;
+            cudaDeviceProp prop{};
+            CHECK_CUDA(cudaGetDevice(&dev));
+            CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
+            if (prop.major >= 12) {
+                const int Qdim = Hq * HD;
+                uint8_t *d_fp4_ref = nullptr, *d_sc_ref = nullptr, *d_fp4_fus = nullptr, *d_sc_fus = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_fp4_ref, (size_t)B * (size_t)(Qdim / 2)));
+                CHECK_CUDA(cudaMalloc(&d_sc_ref, (size_t)B * (size_t)(Qdim / 16)));
+                CHECK_CUDA(cudaMalloc(&d_fp4_fus, (size_t)B * (size_t)(Qdim / 2)));
+                CHECK_CUDA(cudaMalloc(&d_sc_fus, (size_t)B * (size_t)(Qdim / 16)));
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(dout_tc, d_fp4_ref, d_sc_ref, B, Qdim, st);
+                bool wrote_fp4 = false;
+                ink::launch_mg_attn_gated_batch(
+                    dq, dg, d_k_ptrs, d_v_ptrs, dout_gr, d_pos,
+                    B, Hq, Hkv, HD, kv_cap_swa, 2048, st, &sk, 2, 188,
+                    nullptr, d_fp4_fus, d_sc_fus, &wrote_fp4);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                REQUIRE(wrote_fp4);
+                std::vector<uint8_t> hf0((size_t)B * (size_t)(Qdim / 2)), hf1((size_t)B * (size_t)(Qdim / 2));
+                std::vector<uint8_t> hs0((size_t)B * (size_t)(Qdim / 16)), hs1((size_t)B * (size_t)(Qdim / 16));
+                CHECK_CUDA(cudaMemcpy(hf0.data(), d_fp4_ref, hf0.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs0.data(), d_sc_ref, hs0.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
+                REQUIRE(hf0 == hf1);
+                REQUIRE(hs0 == hs1);
+                cudaFree(d_fp4_ref); cudaFree(d_sc_ref); cudaFree(d_fp4_fus); cudaFree(d_sc_fus);
+            }
         }
 
         for (int b = 0; b < max_B; ++b) {
