@@ -566,16 +566,22 @@ __global__ void mg_post_norm_res_pre_norm_kernel(
 __global__ void mg_bf16_to_scaled_half_kernel(
     const __nv_bfloat16* __restrict__ src_bf16,
     __half* __restrict__ dst_half,
-    int total_u4) {
+    int total_elems) {
     constexpr float kXScale = 0.0625f;
+    const int total_u4 = total_elems >> 3;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_u4) return;
-    const uint4 v = reinterpret_cast<const uint4*>(src_bf16)[idx];
-    __half2* dst = reinterpret_cast<__half2*>(dst_half) + (size_t)idx * 4u;
-    dst[0] = mg_bf16x2_u32_to_h2(v.x, kXScale);
-    dst[1] = mg_bf16x2_u32_to_h2(v.y, kXScale);
-    dst[2] = mg_bf16x2_u32_to_h2(v.z, kXScale);
-    dst[3] = mg_bf16x2_u32_to_h2(v.w, kXScale);
+    if (idx < total_u4) {
+        const uint4 v = reinterpret_cast<const uint4*>(src_bf16)[idx];
+        __half2* dst = reinterpret_cast<__half2*>(dst_half) + (size_t)idx * 4u;
+        dst[0] = mg_bf16x2_u32_to_h2(v.x, kXScale);
+        dst[1] = mg_bf16x2_u32_to_h2(v.y, kXScale);
+        dst[2] = mg_bf16x2_u32_to_h2(v.z, kXScale);
+        dst[3] = mg_bf16x2_u32_to_h2(v.w, kXScale);
+    } else if (idx == total_u4) {
+        for (int i = total_u4 << 3; i < total_elems; ++i) {
+            dst_half[i] = __float2half_rn(mg_bf2f(src_bf16[i]) * kXScale);
+        }
+    }
 }
 
 __global__ void mg_nvfp4_gemv_t1_smem_nr4_kernel(
@@ -4389,8 +4395,6 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel(
     constexpr int BM = 16;
     constexpr int BK = 256;
     constexpr int BN = BN_WARPS * 8;
-    constexpr float kXScale = 0.0625f;
-    constexpr float kInvXScale = 16.0f;
 
     // Static SMEM (BN_WARPS=4): 16,896 + 4,608 + 4,608 + 512 + 512 = 27,136 B (26.5 KiB <= 48 KiB)
     __shared__ __align__(16) __half sh_A[2][BM][BK + 8];
@@ -4557,6 +4561,8 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel(
     const int gn0 = n0 + wid * 8 + tid_g * 2;
     const bool even_inter = ((inter & 1) == 0);
     if constexpr (SPLIT_K == 1) {
+        constexpr float kXScale = 0.0625f;
+        constexpr float kInvXScale = 16.0f;
         const float gsg_s = gsg * kInvXScale;
         const float gsu_s = gsu * kInvXScale;
         auto swiglu_f = [&](float g_raw, float u_raw) -> float {
@@ -5210,8 +5216,6 @@ __global__ void __launch_bounds__(128, 4) mg_nvfp4_gate_up_swiglu_w4a4_tc_mw_ker
 
     const int K_bytes = K >> 1;
     const int K_s = K >> 4;
-    const int inter_half = inter >> 1;
-    const int inter_s = inter >> 4;
     const int b_row_base = wid * 16;
 
     auto issue_stage = [&](int st, int k_byte, int k_s) {
@@ -5325,6 +5329,8 @@ __global__ void __launch_bounds__(128, 4) mg_nvfp4_gate_up_swiglu_w4a4_tc_mw_ker
         }
 
         if (act_fp4_out && act_sc_out) {
+            const int inter_half = inter >> 1;
+            const int inter_s = inter >> 4;
             // Ensure all warps have finished reading sm_b_u.b before aliasing sm_b_u.swiglu
             __syncthreads();
             sm_b_u.swiglu[g][wid * 8 + t] = y0[0];
@@ -6353,10 +6359,10 @@ void launch_mg_bf16_to_scaled_half(
     int K,
     cudaStream_t stream) {
     if (M <= 0 || K <= 0 || !src_bf16 || !dst_half) return;
-    const int total_u4 = (M * K) >> 3;
-    if (total_u4 <= 0) return;
-    mg_bf16_to_scaled_half_kernel<<<dim3((total_u4 + 255) / 256), dim3(256), 0, stream>>>(
-        src_bf16, dst_half, total_u4);
+    const int total_elems = M * K;
+    const int total_work = (total_elems + 7) >> 3;
+    mg_bf16_to_scaled_half_kernel<<<dim3((total_work + 255) / 256), dim3(256), 0, stream>>>(
+        src_bf16, dst_half, total_elems);
 }
 
 void launch_mg_nvfp4_gemv(

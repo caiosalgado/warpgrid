@@ -782,85 +782,95 @@ static std::vector<float> cpu_nvfp4_gemm_f32(
 
 void test_w4b_gate_up_sk2(cudaStream_t st, std::mt19937& rng) {
     // Test W4B GATE_UP_SK2 (exact W4A16 COAL256_V2 SK=2 + fused SwiGLU reduce + inline out_half_scaled)
-    // across M=16 (full tile) and M=5 (partial tile), including non-multiple-of-32 & odd inter tail!
-    const int D = 1024; // 4 BK=256 steps -> 2 steps per split
+    // across D={1024 (even 4 steps -> 2+2), 768 (odd 3 steps -> 2+1)}, inter={1024, odd 521}, and M={16, 5}!
     const float gsg = 0.25f, gsu = 0.22f;
-    for (int inter : {1024, 521}) {
-        std::vector<uint8_t> wg_f, wg_s, wu_f, wu_s;
-        rand_nvfp4(inter, D, rng, wg_f, wg_s);
-        rand_nvfp4(inter, D, rng, wu_f, wu_s);
-        auto* dwg_f = dev_alloc_copy(wg_f); auto* dwg_s = dev_alloc_copy(wg_s);
-        auto* dwu_f = dev_alloc_copy(wu_f); auto* dwu_s = dev_alloc_copy(wu_s);
+    for (int D : {1024, 768}) {
+        for (int inter : {1024, 521}) {
+            std::vector<uint8_t> wg_f, wg_s, wu_f, wu_s;
+            rand_nvfp4(inter, D, rng, wg_f, wg_s);
+            rand_nvfp4(inter, D, rng, wu_f, wu_s);
+            auto* dwg_f = dev_alloc_copy(wg_f); auto* dwg_s = dev_alloc_copy(wg_s);
+            auto* dwu_f = dev_alloc_copy(wu_f); auto* dwu_s = dev_alloc_copy(wu_s);
 
-        for (int M : {16, 5}) {
-            auto hx = rand_bf16((size_t)M * D, rng, 0.4f);
-            auto ref_g = cpu_nvfp4_gemm_f32(hx, wg_f, wg_s, gsg, M, inter, D);
-            auto ref_u = cpu_nvfp4_gemm_f32(hx, wu_f, wu_s, gsu, M, inter, D);
-            std::vector<__nv_bfloat16> ref_bf16((size_t)M * inter);
-            for (size_t i = 0; i < ref_bf16.size(); ++i) {
-                const float g = ref_g[i];
-                ref_bf16[i] = __float2bfloat16((g / (1.0f + std::exp(-g))) * ref_u[i]);
+            for (int M : {16, 5}) {
+                auto hx = rand_bf16((size_t)M * D, rng, 0.4f);
+                auto ref_g = cpu_nvfp4_gemm_f32(hx, wg_f, wg_s, gsg, M, inter, D);
+                auto ref_u = cpu_nvfp4_gemm_f32(hx, wu_f, wu_s, gsu, M, inter, D);
+                std::vector<__nv_bfloat16> ref_bf16((size_t)M * inter);
+                for (size_t i = 0; i < ref_bf16.size(); ++i) {
+                    const float g = ref_g[i];
+                    ref_bf16[i] = __float2bfloat16((g / (1.0f + std::exp(-g))) * ref_u[i]);
+                }
+
+                auto* dx = dev_alloc_copy(hx);
+                __half *dx_half, *dh_sk2, *dh_ref;
+                __nv_bfloat16 *dout_sk1, *dout_sk2, *dout_graph;
+                float* d_gu_sk;
+                const size_t gu_sk_floats = 4u * (size_t)M * (size_t)inter;
+                CHECK_CUDA(cudaMalloc(&dx_half, (size_t)M * D * sizeof(__half)));
+                CHECK_CUDA(cudaMalloc(&dh_sk2, (size_t)M * inter * sizeof(__half)));
+                CHECK_CUDA(cudaMalloc(&dh_ref, (size_t)M * inter * sizeof(__half)));
+                CHECK_CUDA(cudaMalloc(&dout_sk1, (size_t)M * inter * 2));
+                CHECK_CUDA(cudaMalloc(&dout_sk2, (size_t)M * inter * 2));
+                CHECK_CUDA(cudaMalloc(&dout_graph, (size_t)M * inter * 2));
+                CHECK_CUDA(cudaMalloc(&d_gu_sk, gu_sk_floats * sizeof(float)));
+                // Poison dh_sk2 & dh_ref so any uninitialized tail element is caught immediately!
+                CHECK_CUDA(cudaMemsetAsync(dh_sk2, 0xA5, (size_t)M * inter * sizeof(__half), st));
+                CHECK_CUDA(cudaMemsetAsync(dh_ref, 0x5A, (size_t)M * inter * sizeof(__half), st));
+
+                ink::launch_mg_bf16_to_scaled_half(dx, dx_half, M, D, st);
+                ink::launch_mg_nvfp4_gate_up_swiglu(
+                    dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
+                    dout_sk1, M, inter, D, st, 1, 0, 188, dx_half, nullptr, true, nullptr, 0);
+                ink::launch_mg_nvfp4_gate_up_swiglu(
+                    dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
+                    dout_sk2, M, inter, D, st, 1, 0, 188, dx_half, dh_sk2, true, d_gu_sk, gu_sk_floats);
+                ink::launch_mg_bf16_to_scaled_half(dout_sk2, dh_ref, M, inter, st);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+                ink::launch_mg_nvfp4_gate_up_swiglu(
+                    dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
+                    dout_graph, M, inter, D, st, 1, 0, 188, dx_half, dh_sk2, true, d_gu_sk, gu_sk_floats);
+                CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+                REQUIRE(graph != nullptr);
+                CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                CHECK_CUDA(cudaGraphDestroy(graph));
+                CHECK_CUDA(cudaGraphLaunch(exec, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                std::vector<__nv_bfloat16> h_sk1((size_t)M * inter), h_sk2((size_t)M * inter), h_gr((size_t)M * inter);
+                std::vector<uint16_t> hh_sk2((size_t)M * inter), hh_ref((size_t)M * inter), hh_cpu((size_t)M * inter);
+                CHECK_CUDA(cudaMemcpy(h_sk1.data(), dout_sk1, h_sk1.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_sk2.data(), dout_sk2, h_sk2.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gr.data(), dout_graph, h_gr.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hh_sk2.data(), dh_sk2, hh_sk2.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hh_ref.data(), dh_ref, hh_ref.size() * 2, cudaMemcpyDeviceToHost));
+
+                for (size_t i = 0; i < hh_cpu.size(); ++i) {
+                    const __half h = __float2half_rn(__bfloat162float(h_sk2[i]) * 0.0625f);
+                    std::memcpy(&hh_cpu[i], &h, sizeof(uint16_t));
+                }
+
+                const double cos_vs_sk1 = bf16_cosine_sim(h_sk1, h_sk2);
+                const double cos_vs_ref = bf16_cosine_sim(ref_bf16, h_sk2);
+                REQUIRE(cos_vs_sk1 > 0.99999);
+                REQUIRE(cos_vs_ref > 0.99999);
+                REQUIRE(hh_sk2 == hh_cpu);
+                REQUIRE(hh_ref == hh_cpu);
+                REQUIRE(count_bf16_bit_diffs(h_sk2, h_gr) == 0);
+
+                CHECK_CUDA(cudaGraphExecDestroy(exec));
+                cudaFree(dx); cudaFree(dx_half); cudaFree(dh_sk2); cudaFree(dh_ref);
+                cudaFree(dout_sk1); cudaFree(dout_sk2); cudaFree(dout_graph); cudaFree(d_gu_sk);
             }
-
-            auto* dx = dev_alloc_copy(hx);
-            __half *dx_half, *dh_sk2, *dh_ref;
-            __nv_bfloat16 *dout_sk1, *dout_sk2, *dout_graph;
-            float* d_gu_sk;
-            const size_t gu_sk_floats = 4u * (size_t)M * (size_t)inter;
-            CHECK_CUDA(cudaMalloc(&dx_half, (size_t)M * D * sizeof(__half)));
-            CHECK_CUDA(cudaMalloc(&dh_sk2, (size_t)M * inter * sizeof(__half)));
-            CHECK_CUDA(cudaMalloc(&dh_ref, (size_t)M * inter * sizeof(__half)));
-            CHECK_CUDA(cudaMalloc(&dout_sk1, (size_t)M * inter * 2));
-            CHECK_CUDA(cudaMalloc(&dout_sk2, (size_t)M * inter * 2));
-            CHECK_CUDA(cudaMalloc(&dout_graph, (size_t)M * inter * 2));
-            CHECK_CUDA(cudaMalloc(&d_gu_sk, gu_sk_floats * sizeof(float)));
-
-            ink::launch_mg_bf16_to_scaled_half(dx, dx_half, M, D, st);
-            ink::launch_mg_nvfp4_gate_up_swiglu(
-                dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
-                dout_sk1, M, inter, D, st, 1, 0, 188, dx_half, nullptr, true, nullptr, 0);
-            ink::launch_mg_nvfp4_gate_up_swiglu(
-                dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
-                dout_sk2, M, inter, D, st, 1, 0, 188, dx_half, dh_sk2, true, d_gu_sk, gu_sk_floats);
-            ink::launch_mg_bf16_to_scaled_half(dout_sk2, dh_ref, M, inter, st);
-            CHECK_CUDA(cudaStreamSynchronize(st));
-
-            cudaGraph_t graph = nullptr;
-            cudaGraphExec_t exec = nullptr;
-            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-            ink::launch_mg_nvfp4_gate_up_swiglu(
-                dx, dwg_f, dwg_s, gsg, dwu_f, dwu_s, gsu,
-                dout_graph, M, inter, D, st, 1, 0, 188, dx_half, dh_sk2, true, d_gu_sk, gu_sk_floats);
-            CHECK_CUDA(cudaStreamEndCapture(st, &graph));
-            REQUIRE(graph != nullptr);
-            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-            CHECK_CUDA(cudaGraphDestroy(graph));
-            CHECK_CUDA(cudaGraphLaunch(exec, st));
-            CHECK_CUDA(cudaStreamSynchronize(st));
-
-            std::vector<__nv_bfloat16> h_sk1((size_t)M * inter), h_sk2((size_t)M * inter), h_gr((size_t)M * inter);
-            std::vector<uint16_t> hh_sk2((size_t)M * inter), hh_ref((size_t)M * inter);
-            CHECK_CUDA(cudaMemcpy(h_sk1.data(), dout_sk1, h_sk1.size() * 2, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h_sk2.data(), dout_sk2, h_sk2.size() * 2, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h_gr.data(), dout_graph, h_gr.size() * 2, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(hh_sk2.data(), dh_sk2, hh_sk2.size() * 2, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(hh_ref.data(), dh_ref, hh_ref.size() * 2, cudaMemcpyDeviceToHost));
-
-            const double cos_vs_sk1 = bf16_cosine_sim(h_sk1, h_sk2);
-            const double cos_vs_ref = bf16_cosine_sim(ref_bf16, h_sk2);
-            REQUIRE(cos_vs_sk1 > 0.99999);
-            REQUIRE(cos_vs_ref > 0.99999);
-            REQUIRE(hh_sk2 == hh_ref);
-            REQUIRE(count_bf16_bit_diffs(h_sk2, h_gr) == 0);
-
-            CHECK_CUDA(cudaGraphExecDestroy(exec));
-            cudaFree(dx); cudaFree(dx_half); cudaFree(dh_sk2); cudaFree(dh_ref);
-            cudaFree(dout_sk1); cudaFree(dout_sk2); cudaFree(dout_graph); cudaFree(d_gu_sk);
+            cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s);
         }
-        cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s);
     }
-    printf("[PASS] W4B GATE_UP_SK2 (M=16 & M=5, inter=1024 & odd 521): cos>0.99999 vs SK=1 & FP32 ref, "
-           "inline out_half_scaled=0 bit_diff, CUDA Graph replay=0 bit_diff\n");
+    printf("[PASS] W4B GATE_UP_SK2 (D=1024 & odd-step 768, M=16 & M=5, inter=1024 & odd 521): cos>0.99999 vs SK=1 & FP32 ref, "
+           "inline & standalone out_half_scaled=0 bit_diff vs CPU, CUDA Graph replay=0 bit_diff\n");
 }
 
 void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
@@ -1008,6 +1018,88 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
     }
 
     cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s); cudaFree(dwd_f); cudaFree(dwd_s);
+
+    // Also exercise half-CTA tail (I_tail = 528, 528 % 32 == 16 -> warps 2..3 & qb=1 OOB!) for both SK=1 & SK=2
+    {
+        const int I_tail = 528;
+        std::vector<uint8_t> tg_f, tg_s, tu_f, tu_s;
+        rand_nvfp4(I_tail, D, rng, tg_f, tg_s);
+        rand_nvfp4(I_tail, D, rng, tu_f, tu_s);
+        auto* dtg_f = dev_alloc_copy(tg_f); auto* dtg_s = dev_alloc_copy(tg_s);
+        auto* dtu_f = dev_alloc_copy(tu_f); auto* dtu_s = dev_alloc_copy(tu_s);
+
+        auto dequant_nvfp4_to_bf16 = [](const std::vector<uint8_t>& fp4, const std::vector<uint8_t>& sc, int M_r, int N_c) {
+            std::vector<__nv_bfloat16> out((size_t)M_r * (size_t)N_c);
+            const int n_blks = N_c >> 4;
+            for (int m = 0; m < M_r; ++m) {
+                for (int b = 0; b < n_blks; ++b) {
+                    const float s = ink::muse_glimmer_e4m3_branchless(sc[(size_t)m * n_blks + b]);
+                    for (int i = 0; i < 8; ++i) {
+                        const uint8_t byte = fp4[(size_t)m * (N_c >> 1) + b * 8 + i];
+                        out[(size_t)m * N_c + b * 16 + 2 * i + 0] = __float2bfloat16(host_e2m1(byte & 0xFu) * s);
+                        out[(size_t)m * N_c + b * 16 + 2 * i + 1] = __float2bfloat16(host_e2m1((byte >> 4) & 0xFu) * s);
+                    }
+                }
+            }
+            return out;
+        };
+
+        for (int M : {16, 5}) {
+            auto hx = rand_bf16((size_t)M * D, rng, 0.5f);
+            auto ref_g = cpu_nvfp4_gemm_f32(hx, tg_f, tg_s, gsg, M, I_tail, D);
+            auto ref_u = cpu_nvfp4_gemm_f32(hx, tu_f, tu_s, gsu, M, I_tail, D);
+            std::vector<__nv_bfloat16> ref_bf16((size_t)M * I_tail);
+            for (size_t i = 0; i < ref_bf16.size(); ++i) {
+                const float g = ref_g[i];
+                ref_bf16[i] = __float2bfloat16((g / (1.0f + std::exp(-g))) * ref_u[i]);
+            }
+            auto* dx = dev_alloc_copy(hx);
+            uint8_t *dx_fp4, *dx_sc, *da1_fp4, *da1_sc, *da2_fp4, *da2_sc;
+            __nv_bfloat16 *da1_bf16, *da2_bf16;
+            float* d_gu_sk;
+            const size_t gu_sk_floats = 4u * (size_t)M * (size_t)I_tail;
+            CHECK_CUDA(cudaMalloc(&dx_fp4, (size_t)M * (D / 2)));
+            CHECK_CUDA(cudaMalloc(&dx_sc, (size_t)M * (D / 16)));
+            CHECK_CUDA(cudaMalloc(&da1_fp4, (size_t)M * (I_tail / 2)));
+            CHECK_CUDA(cudaMalloc(&da1_sc, (size_t)M * (I_tail / 16)));
+            CHECK_CUDA(cudaMalloc(&da2_fp4, (size_t)M * (I_tail / 2)));
+            CHECK_CUDA(cudaMalloc(&da2_sc, (size_t)M * (I_tail / 16)));
+            CHECK_CUDA(cudaMalloc(&da1_bf16, (size_t)M * I_tail * 2));
+            CHECK_CUDA(cudaMalloc(&da2_bf16, (size_t)M * I_tail * 2));
+            CHECK_CUDA(cudaMalloc(&d_gu_sk, gu_sk_floats * sizeof(float)));
+
+            ink::launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
+                dx, dx_fp4, dx_sc, dtg_f, dtg_s, gsg, dtu_f, dtu_s, gsu,
+                da1_fp4, da1_sc, da1_bf16, M, I_tail, D, st, nullptr, 0);
+            ink::launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
+                dx, dx_fp4, dx_sc, dtg_f, dtg_s, gsg, dtu_f, dtu_s, gsu,
+                da2_fp4, da2_sc, da2_bf16, M, I_tail, D, st, d_gu_sk, gu_sk_floats);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> hb1((size_t)M * I_tail), hb2((size_t)M * I_tail);
+            std::vector<uint8_t> hf1((size_t)M * (I_tail / 2)), hs1((size_t)M * (I_tail / 16));
+            std::vector<uint8_t> hf2((size_t)M * (I_tail / 2)), hs2((size_t)M * (I_tail / 16));
+            CHECK_CUDA(cudaMemcpy(hb1.data(), da1_bf16, hb1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hb2.data(), da2_bf16, hb2.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hf1.data(), da1_fp4, hf1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs1.data(), da1_sc, hs1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hf2.data(), da2_fp4, hf2.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs2.data(), da2_sc, hs2.size(), cudaMemcpyDeviceToHost));
+
+            auto dq1 = dequant_nvfp4_to_bf16(hf1, hs1, M, I_tail);
+            auto dq2 = dequant_nvfp4_to_bf16(hf2, hs2, M, I_tail);
+            REQUIRE(bf16_cosine_sim(ref_bf16, hb1) > 0.96);
+            REQUIRE(bf16_cosine_sim(hb1, hb2) > 0.99999);
+            REQUIRE(bf16_cosine_sim(ref_bf16, dq1) > 0.95);
+            REQUIRE(bf16_cosine_sim(dq1, dq2) > 0.9999);
+
+            cudaFree(dx); cudaFree(dx_fp4); cudaFree(dx_sc);
+            cudaFree(da1_fp4); cudaFree(da1_sc); cudaFree(da2_fp4); cudaFree(da2_sc);
+            cudaFree(da1_bf16); cudaFree(da2_bf16); cudaFree(d_gu_sk);
+        }
+        printf("[PASS] W4C FFN_W4A4_TC half-CTA tail (I=528, M=16 & M=5, SK=1 & SK=2): BF16 & NVFP4 dequant verified\n");
+        cudaFree(dtg_f); cudaFree(dtg_s); cudaFree(dtu_f); cudaFree(dtu_s);
+    }
 }
 
 void test_w3c_fast_epilogue(cudaStream_t st, std::mt19937& rng) {
