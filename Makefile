@@ -351,6 +351,9 @@ tests/test_hy4_flash_vision_cuda: tests/test_hy4_flash_vision_cuda.cu $(HY4_FLAS
 tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh src/cuda/exl3_moe_det.hpp $(NEMOCHONK_CUDA_HDRS) src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/dflash2/config.hpp src/models/nemochonk/config.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
+tests/test_muse_glimmer_c1_stack_verify: tests/test_muse_glimmer_c1_stack_verify.cu src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/kernels.cuh src/models/muse_glimmer/config.hpp src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/dflash2/cuda/kernels.cu src/dflash2/cuda/kernels.cuh src/cuda/kernel_primitives.cuh src/sampling.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_c1_stack_verify.cu src/models/muse_glimmer/cuda/kernels.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/dflash2/cuda/kernels.cu -o tests/test_muse_glimmer_c1_stack_verify $(LDFLAGS)
+
 test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_cuda_fitq2_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision tests/test_hy4_flash_batch_cuda tests/test_hy4_flash_fitq2_cuda tests/test_hy4_flash_vision_cuda tests/test_hy4_flash_model_cuda
 	./tests/test_host
 	./tests/test_dflash2_cuda
@@ -418,7 +421,7 @@ test-spec20b: tests/test_spec20b_zerosync_avx2
 	./tests/test_spec20b_zerosync_avx2
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_muse_glimmer_c1_stack_verify tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
 endif
 endif
 

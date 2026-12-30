@@ -63,6 +63,11 @@ public:
     int max_slots = 4;
     bool loaded = false;
     bool use_cuda_graph = true;
+    bool use_coal256_pipe = false;
+    bool use_df2_tc_attn = false;
+    bool use_full_vocab = false;
+    bool use_splitv_topk16 = false;
+    bool use_select_par = false;
 
     std::vector<int> target_layer_ids = {1, 13, 25, 37, 49};
 
@@ -75,6 +80,9 @@ public:
     __nv_bfloat16* d_dequant_scratch = nullptr;
     __nv_bfloat16* d_mlp_act = nullptr;
     float* d_logits_f32 = nullptr;
+    float* d_topk_part_v = nullptr;
+    int32_t* d_topk_part_i = nullptr;
+    int topk_part_max_rows = 0;
     float* d_tc_splitk_scratch = nullptr;
 
     ~MuseGlimmerDFlash2() = default;

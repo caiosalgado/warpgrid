@@ -169,6 +169,13 @@ public:
     bool kv_int2 = false;
     int common_prefix_pages = 0;
     bool use_cascade_prefix = true;
+    bool use_coal256_pipe = false;
+    int verify_splitk_tc_splits = 0;
+    int verify_lt_mode = 0; // 0=OFF, 1=ALL (Attn+FFN), 2=FFN-only (Attn+lm_head W4A16)
+    bool use_verify_argmax_par = false;
+    int verify_argmax_max_rows = 0;
+    MuseGlimmerT1ExactConfig t1_exact{};
+    int sm_count_ = 188;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
@@ -231,6 +238,10 @@ public:
     __nv_bfloat16* d_lm_head_bf16 = nullptr;
     int lm_head_bf16_max_m_ = 0;
     float* d_logits_f32 = nullptr;
+    float* d_t1_argmax_v = nullptr;
+    int32_t* d_t1_argmax_i = nullptr;
+    float* d_verify_argmax_v = nullptr;
+    int32_t* d_verify_argmax_i = nullptr;
     float* d_tc_splitk_scratch = nullptr;
     MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
     SampledRowSummary* d_sampled_summaries = nullptr;
@@ -565,6 +576,9 @@ private:
         int B, std::vector<float>& h_logits_flat);
     const Fp4LtPlan& ensure_fp4_lt_plan(int M_pad, int N, int K, const uint8_t* a_scale_ptr);
     void prewarm_decode_lt_plans(int B);
+    void prewarm_verify_lt_plans(int L);
+    void launch_t1_argmax_f32();
+    void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);
