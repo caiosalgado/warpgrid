@@ -226,7 +226,7 @@ void launch_mg_sample_f32_batch(
     const int32_t* d_dry_toks,
     const float* d_dry_vals,
     int32_t* d_out_ids,
-    cudaStream_t stream);
+    cudaStream_t stream, bool radix = false);
 
 void launch_mg_gather_kv_ptrs(
     const int32_t* d_batch_slots,

@@ -308,7 +308,7 @@ NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/
 GLM_LOOP_CUDA_HDRS := src/models/glm_loop/cuda/model.hpp
 HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/device_arena.hpp src/models/hy4_flash/cuda/shared_attention.hpp src/models/hy4_flash/cuda/shared_attention.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh src/models/hy4_flash/cuda/fitq2_banks.hpp src/models/hy4_flash/cuda/limits.hpp src/models/hy4_flash/cuda/vision_kernels.cuh src/models/hy4_flash/cuda/vision.cuh src/models/hy4_flash/vision.hpp
 DORY2_CUDA_HDRS := src/models/dory2/cuda/kernels.cuh src/models/dory2/cuda/model.hpp
-CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS) $(DORY2_CUDA_HDRS)
+CUDA_HDRS += src/models/muse_glimmer/cuda/sample_radix.cuh src/models/muse_glimmer/cuda/prefill_pack.hpp src/models/muse_glimmer/sampled_dispatch_policy.hpp $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS) $(DORY2_CUDA_HDRS)
 
 all: $(TARGET)
 
@@ -320,6 +320,9 @@ tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_c
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_dflash2_cuda $(LDFLAGS)
+
+tests/test_muse_glimmer_batch_sampler_exact: tests/test_muse_glimmer_batch_sampler_exact.cu src/models/muse_glimmer/cuda/sample_radix.cuh src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/kernels.cuh src/sampling.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -Xptxas=-v tests/test_muse_glimmer_batch_sampler_exact.cu src/models/muse_glimmer/cuda/kernels.cu -o tests/test_muse_glimmer_batch_sampler_exact $(LDFLAGS)
 
 tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/cuda/ds_slot_state_io.cuh src/dspark_sampled_chain.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/csa2_indexer_tile.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
@@ -381,6 +384,9 @@ tests/test_spec15a_l2_tc_moe: tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/
 test-spec15a: tests/test_spec15a_l2_tc_moe
 	./tests/test_spec15a_l2_tc_moe
 
+tests/test_muse_glimmer_batch_prefill_model_ab: tests/test_muse_glimmer_batch_prefill_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) src/cuda/kernels_gguf.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_batch_prefill_model_ab.cu $(MUSE_GLIMMER_CUDA_SRCS) src/cuda/kernels_gguf.cu $(DFLASH2_CUDA_SRCS) src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu -o tests/test_muse_glimmer_batch_prefill_model_ab $(LDFLAGS)
+
 tests/test_spec16_cuda: tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec16_cuda $(LDFLAGS)
 
@@ -418,7 +424,7 @@ test-spec20b: tests/test_spec20b_zerosync_avx2
 	./tests/test_spec20b_zerosync_avx2
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_muse_glimmer_batch_sampler_exact tests/test_muse_glimmer_batch_prefill_model_ab tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
 endif
 endif
 
@@ -499,7 +505,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_metal_load.inc src/models/hy4_flash/metal/load_checks.hpp
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: src/models/muse_glimmer/cuda/prefill_pack.hpp src/models/muse_glimmer/sampled_dispatch_policy.hpp tests/test_hy4_flash_metal_load.inc src/models/hy4_flash/metal/load_checks.hpp
 
 test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_openai_sampling_parity.inc tests/test_treestack_and_gumbo.inc tests/test_nemochonk_treestack.inc tests/test_nemochonk_paged_kv.inc tests/test_nemochonk_pca_and_dsa.inc tests/test_nemochonk_prefill_plan.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)

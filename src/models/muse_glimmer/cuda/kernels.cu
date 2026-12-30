@@ -2899,6 +2899,8 @@ __device__ __forceinline__ float mg_sample_adj_logit(
     return v;
 }
 
+#include "sample_radix.cuh"
+
 __global__ void mg_sample_f32_batch_kernel(
     const float* __restrict__ logits,
     int B,
@@ -4161,8 +4163,13 @@ void launch_mg_sample_f32_batch(
     const int32_t* d_dry_toks,
     const float* d_dry_vals,
     int32_t* d_out_ids,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool radix) {
     if (B <= 0 || V <= 0) return;
+    if (radix) {
+        mg_sample_radix_batch_kernel<<<dim3(B), dim3(1024), 0, stream>>>(
+            logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
+        return;
+    }
     mg_sample_f32_batch_kernel<<<dim3(B), dim3(256), 0, stream>>>(
         logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
 }
