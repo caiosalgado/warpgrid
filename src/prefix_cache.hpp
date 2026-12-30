@@ -1290,10 +1290,12 @@ class PrefillStop {
 public:
     static constexpr int kMaxWaits = 4;
 
-    PrefillStop(int chunk, int limit, bool slot_writes) : chunk_(chunk), limit_(limit), writes_(slot_writes) {}
+    // A yielding backend can defer long prompts even without a per-round token limit.
+    PrefillStop(int chunk, int limit, bool slot_writes, bool protect_long = false)
+        : chunk_(chunk), limit_(limit), writes_(slot_writes), protect_long_(protect_long) {}
 
     /** Returns whether a long prompt that waited for `waits` rounds may go before the short ones. */
-    bool long_turn_due(int waits) const noexcept { return limit_ > 0 && waits >= kMaxWaits; }
+    bool long_turn_due(int waits) const noexcept { return (limit_ > 0 || protect_long_) && waits >= kMaxWaits; }
 
     /** Lets a long prompt read one chunk first. The caller makes sure that one can read in this round. */
     void give_long_turn() noexcept { long_first_ = true; }
@@ -1303,7 +1305,9 @@ public:
 
     /** Returns the new count of waiting rounds at the end of a round. `long_waits` tells whether a long prompt is unread. */
     int waits_after_round(int waits, bool long_waits) const noexcept {
-        return limit_ > 0 && long_waits && !long_read_ ? waits + 1 : 0;
+        if (!long_waits || long_read_) return 0;
+        if (protect_long_) return waits >= kMaxWaits ? kMaxWaits : waits + 1;
+        return limit_ > 0 ? waits + 1 : 0;
     }
 
     /** Returns whether a limit applies now. */
@@ -1324,7 +1328,7 @@ public:
      */
     bool allows(int rest, int short_tokens) const noexcept {
         const bool is_long = rest > short_prompt();
-        if (long_first_ && !is_long && limited()) return false;
+        if (long_first_ && !is_long && (limited() || protect_long_)) return false;
         const int reserved = is_long && !long_first_ ? short_tokens : 0;
         if (!limited()) return limit_ <= 0 || reserved == 0;
         const int next = std::min(rest, short_prompt());
@@ -1348,6 +1352,7 @@ private:
     int limit_;
     int used_ = 0;
     bool writes_;
+    bool protect_long_;
     bool long_first_ = false;
     bool long_read_ = false;
 };

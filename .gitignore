@@ -59,3 +59,5 @@ mobile/android/build/
 configs/fleet_e2e.local.toml
 bench/fleet_e2e_results/
 tests/test_hy4_flash_metal_live
+/tests/test_muse_glimmer_batch_sampler_exact
+/tests/test_muse_glimmer_batch_prefill_model_ab

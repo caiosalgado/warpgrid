@@ -1,5 +1,6 @@
 #pragma once
 #include "ds_tp_comm.hpp"
+#include "models/muse_glimmer/cuda/prefill_pack.hpp"
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
@@ -37,6 +38,7 @@ struct MuseGlimmerNvfp4Weight {
     int N_pad = 0;
     int K = 0;
     float global_scale = 1.0f;
+    __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model
 };
 
 struct MuseGlimmerLayerWeightsCuda {
@@ -166,7 +168,23 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
+    enum class MgBatchPrefillMode : uint8_t { Off = 0, Exact = 1, PackedNvfp4 = 2 };
+    MgBatchPrefillMode batch_prefill_mode = MgBatchPrefillMode::Off;
+    bool use_batch_prefill = false;
+    bool cold_slots = false;
+    bool retain_inplace_prefix() const { return !cold_slots; }
+    uint64_t nvfp4_prefill_layers = 0;
+    bool pack_bf16_prefill = false;
+    uint64_t packed_prefill_projections = 0;
+    uint64_t batch_prefill_calls = 0;
+    uint64_t batch_prefill_seqs = 0;
+    uint64_t batch_prefill_tokens = 0;
     int decode_lt_lm_head_min_b = 4;
+    bool radix_sampler = false;
+    bool sampler_stats = false;
+    uint64_t sampled_rows = 0;
+    uint64_t radix_rows = 0;
+    uint64_t host_fallback_rows = 0;
     bool kv_int2 = false;
     int common_prefix_pages = 0;
     bool use_cascade_prefix = true;
@@ -342,6 +360,7 @@ public:
     double model_load_s_ = 0.0;
     float logit_softcap_ = 20.0f;
     size_t kv_bytes_total_ = 0;
+    size_t resident_budget_bytes = 0;
     size_t weight_bytes_total_ = 0;
     bool unified_memory_ = false;
     std::vector<void*> owned_allocs;
@@ -363,6 +382,29 @@ public:
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
+    bool batch_prefill_enabled() const {
+        return use_batch_prefill && tp_size == 1 && !pp_cfg.enabled() && max_slots >= 2 && !df2.loaded &&
+               decode_lt_lm_head_min_b != 1 && mg_prefill_cache_supported(kv_int2, kvqsa_loaded_);
+    }
+    bool batch_prefill_slice_supported(int rows) const {
+        return mg_prefill_slice_supported(rows);
+    }
+    int batch_prefill_max_seqs() const {
+        return std::min(max_slots, max_batch_rows_);
+    }
+    void forward_batch_prefill_gpu(
+        const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
+        const int* h_slots, const int* h_start_pos, int K, int T_total);
+    void linear_proj_batch_reuse_dequant(
+        const int* h_offsets, const int* h_lens, int K,
+        const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
+        bool allow_nvfp4_ge256);
+    void forward_batch_prefill_greedy(
+        const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
+        const int* h_slots, const int* h_start_pos, int K, int T_total, int32_t* h_out_tokens);
+    void forward_batch_prefill_logits(
+        const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
+        const int* h_slots, const int* h_start_pos, int K, int T_total, std::vector<float>& h_logits_flat);
     bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
     }

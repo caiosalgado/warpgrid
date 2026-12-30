@@ -136,6 +136,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
+#include "models/muse_glimmer/cuda/prefill_pack.hpp"
 #include "models/muse_glimmer/vision.hpp"
 #if defined(WARPGRID_METAL)
 #if defined(__APPLE__)
@@ -35883,6 +35884,8 @@ int main(int argc, char** argv) {
         check_traits.template operator()<ink::MuseGlimmerModel>();
 #endif
         struct MuseInplaceServerModel : cov::ScriptedModel {
+            bool cold = false;
+            bool retain_inplace_prefix() const { return !cold; }
             std::vector<int> first_prefill_starts;
             std::vector<bool> dspark_committed;
             int max_trunc = 8192;
@@ -35949,6 +35952,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ((int)mm->first_prefill_starts.size(), 2);
         EXPECT_EQ(mm->first_prefill_starts[0], 0);
         EXPECT_TRUE(mm->first_prefill_starts[1] > 500);
+        auto* cold = new MuseInplaceServerModel();
+        cold->cold = true;
+        cold->cfg = mm->cfg;
+        cold->max_slots = mm->max_slots;
+        cold->num_snapshots = 0;
+        cold->max_seq_len = mm->max_seq_len;
+        cold->num_kv_blocks = mm->num_kv_blocks;
+        cold->max_batch_tokens = mm->max_batch_tokens;
+        cold->draft_k = mm->draft_k;
+        const int cold_port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*cold, *fx.tok, "muse-cold-test", p);
+        });
+        EXPECT_TRUE(cold_port > 0);
+        for (const auto& body : {body1, body2}) {
+            auto response = cov::http_req(cold_port, "POST", "/v1/chat/completions", body);
+            EXPECT_EQ(response.status, 200);
+        }
+        EXPECT_EQ((int)cold->first_prefill_starts.size(), 2);
+        EXPECT_EQ(cold->first_prefill_starts.at(0), 0);
+        EXPECT_EQ(cold->first_prefill_starts.at(1), 0);
         EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
         EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
 
@@ -45119,6 +45142,14 @@ int main(int argc, char** argv) {
         }
     });
 
+    run_test("muse_glimmer_radix_sampler_requires_single_gpu_batch_opt_in", []() {
+        EXPECT_TRUE(ink::mg_use_radix_batch(true, 2, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(false, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 1, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 8, 2, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 8, 1, true));
+    });
+
     run_test("muse_glimmer_b1_sampled_dispatch_and_rng_dry_transitions", []() {
         // 1. Dispatch predicate matrix: ONLY B==1 && temp>0 && tp_size==1 && !pp_enabled bypasses to T=1 CPU.
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 1.0f));
@@ -47602,6 +47633,226 @@ int main(int argc, char** argv) {
         EXPECT_EQ(sum, 15);
     });
 #endif
+    run_test("muse_glimmer_batch_prefill_request_admission", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        EXPECT_TRUE(Policy::eligible(false, false, false));
+        EXPECT_TRUE(!Policy::eligible(true, false, false));
+        EXPECT_TRUE(!Policy::eligible(false, true, false));
+        EXPECT_TRUE(!Policy::eligible(false, false, true));
+    });
+
+    run_test("muse_glimmer_batch_prefill_lt_padding", []() {
+        for (int rows : {1, 154, 255, 256, 272, 2048})
+            EXPECT_TRUE(ink::mg_prefill_slice_supported(rows));
+        for (int rows : {-1, 0, 257, 1791, 2047})
+            EXPECT_TRUE(!ink::mg_prefill_slice_supported(rows));
+    });
+
+    run_test("muse_glimmer_batch_prefill_cache_types", []() {
+        EXPECT_TRUE(ink::mg_prefill_cache_supported(false, false));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, false));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(false, true));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, true));
+    });
+
+    run_test("muse_glimmer_resident_prefill_budget", []() {
+        using ink::mg_resident_bytes;
+        constexpr auto free_bytes = 90ull << 30;
+        EXPECT_TRUE(!mg_resident_bytes(nullptr, free_bytes));
+        for (auto invalid : {"", "0", "-1", " 2", "1g", "61441", "9999999999999"})
+            EXPECT_TRUE(!mg_resident_bytes(invalid, free_bytes));
+        EXPECT_TRUE(!mg_resident_bytes("512", 8ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("512", free_bytes) == (512ull << 20));
+        EXPECT_TRUE(mg_resident_bytes("61440", free_bytes) == (60ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("61440", 9ull << 30) == (1ull << 30));
+    });
+
+    run_test("muse_glimmer_nvfp4_pack_opt_in", []() {
+        constexpr int starts[]{0, 128}, rows[]{128, 255}, short_rows[]{128, 127};
+        using ink::mg_can_pack_nvfp4;
+        EXPECT_TRUE(mg_can_pack_nvfp4(true, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(false, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, false, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, false, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, rows, 1, 128));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, short_rows, 2, 255));
+    });
+    run_test("muse_glimmer_bf16_pack_partition", []() {
+        using ink::mg_can_pack_bf16;
+        constexpr int contiguous[]{0, 128};
+        constexpr int edges[]{128, 255};
+        constexpr int short_slot[]{128, 127};
+        constexpr int long_slot[]{128, 256};
+        constexpr int gap[]{0, 129};
+        constexpr int overlap[]{0, 127};
+        constexpr int shifted[]{1, 129};
+        EXPECT_TRUE(mg_can_pack_bf16(contiguous, edges, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 1, 128));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, short_slot, 2, 255));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, long_slot, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(gap, edges, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(overlap, edges, 2, 382));
+        EXPECT_TRUE(!mg_can_pack_bf16(shifted, edges, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 2, 382));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 2, 384));
+    });
+    run_test("muse_glimmer_exact_group_budget", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        ink::PrefillStop free(2048, 0, true);
+        ink::PrefillStop limited(2048, 512, true);
+        limited.read(400);
+        for (const char* bad : {"-1", "1", " 512", "512x", "2147483648"}) {
+            const auto off = Policy::parse(bad, "1");
+            EXPECT_EQ(off.cap(2048, free), 2048);
+            EXPECT_TRUE(!off.yield);
+        }
+        EXPECT_EQ(Policy::parse(nullptr, nullptr).tokens, 0);
+        const auto bounded = Policy::parse("672", "0");
+        EXPECT_EQ(bounded.cap(2048, free), 672);
+        EXPECT_EQ(bounded.cap(256, free), 256);
+        EXPECT_EQ(bounded.cap(2048, limited), 112);
+        EXPECT_EQ(Policy::parse(nullptr, nullptr).cap(2048, limited), 112);
+        EXPECT_EQ(free.short_prompt(), 2048);
+        EXPECT_TRUE(!bounded.should_yield(0, true, true));
+        EXPECT_EQ(Policy::load(42).tokens, 0);
+    });
+    run_test("muse_glimmer_exact_group_decode_yield", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        const auto interleaved = Policy::parse("672", "1");
+        EXPECT_TRUE(interleaved.should_yield(0, true, true));
+        EXPECT_TRUE(!interleaved.should_yield(0, false, true));
+        EXPECT_TRUE(!interleaved.should_yield(0, true, false));
+        EXPECT_TRUE(!interleaved.should_yield(ink::PrefillStop::kMaxWaits, true, true));
+        EXPECT_TRUE(!Policy::parse("672", "10").yield);
+        EXPECT_TRUE(Policy::parse(nullptr, "1").yield);
+        EXPECT_TRUE(Policy::parse("0", "1").yield);
+        EXPECT_TRUE(!Policy::parse("", nullptr).yield);
+    });
+    run_test("muse_glimmer_exact_replenished_pairs", []() {
+        // Three slots, an unread long prompt and two short arrivals with max_tokens=6.
+        // No token limit on Muse. A non-yielding decode burst is NOT prefill progress.
+        const auto policy = ink::ExactPrefillPolicy::parse("384", "1");
+        int waits = 0, yielded_rounds = 0, generated = 0, batches = 0, long_reads = 0;
+        for (int round = 0; round <= ink::PrefillStop::kMaxWaits; ++round) {
+            auto stop = policy.begin_round(2048, 0, generated > 0);
+            if (stop.long_turn_due(waits)) stop.give_long_turn();
+            const int cap = policy.cap(2048, stop);
+            int used = 0, count = 0;
+            if (!generated) {
+                for (int n : {160, 158}) {
+                    if (!policy.fits(cap, used, n)) break;
+                    used += n;
+                    ++count;
+                }
+            }
+            const bool grouped = policy.use_batch(count);
+            if (grouped) {
+                ++batches;
+                generated = 1;
+                stop.slot_writes();
+            }
+            const bool yielded = grouped && policy.should_yield(yielded_rounds, generated > 0, true);
+            yielded_rounds = yielded ? yielded_rounds + 1 : 0;
+            const bool fresh = generated > 0 && generated < 4;
+            if (!yielded && !policy.defer_long(stop, fresh, 0, 1) && stop.allows(8192, 318)) {
+                EXPECT_TRUE(stop.long_first());
+                EXPECT_EQ(count, 0);
+                EXPECT_TRUE(!stop.allows(160, 318));
+                EXPECT_TRUE(stop.allows(8192, 318));
+                stop.read(2048, true);
+                ++long_reads;
+            }
+            waits = stop.waits_after_round(waits, true);
+            if (generated) {
+                generated += policy.decode_steps(yielded, 1);
+                EXPECT_EQ(generated, grouped ? 2 : 6);
+                if (generated == 6) generated = 0;
+            }
+        }
+        EXPECT_EQ(batches, 2);
+        EXPECT_EQ(long_reads, 1);
+        EXPECT_EQ(waits, 0);
+        EXPECT_TRUE(policy.fits(318, 160, 158));
+        const auto small = ink::ExactPrefillPolicy::parse("256", "1");
+        auto stop = small.begin_round(2048, 0, false);
+        int used = 0, count = 0;
+        for (int n : {160, 158}) {
+            if (!small.fits(small.cap(2048, stop), used, n)) break;
+            used += n;
+            ++count;
+        }
+        EXPECT_EQ(count, 1);
+        EXPECT_TRUE(!small.use_batch(count));
+        EXPECT_TRUE(stop.allows(160, 318));
+        EXPECT_EQ(stop.chunk(2048), 2048);
+    });
+    run_test("muse_glimmer_batch_prefill_server_compat", []() {
+        struct NoBatchModel {};
+        NoBatchModel nb;
+        EXPECT_TRUE(!ink::batch_prefill_enabled_compat(nb));
+        EXPECT_EQ(ink::batch_prefill_max_seqs_compat(nb), 0);
+
+        struct MockBatchPrefillModel {
+            bool enabled = true;
+            int max_seqs = 8;
+            int greedy_calls = 0;
+            int logits_calls = 0;
+            int last_K = 0;
+            int last_T = 0;
+            bool batch_prefill_enabled() const { return enabled; }
+            int batch_prefill_max_seqs() const { return max_seqs; }
+            void forward_batch_prefill_greedy(
+                const int32_t* toks, const int* offs, const int* lens,
+                const int* slots, const int* starts, int K, int T_total, int32_t* out_toks) {
+                ++greedy_calls;
+                last_K = K;
+                last_T = T_total;
+                for (int i = 0; i < K; ++i) {
+                    out_toks[i] = toks[offs[i] + lens[i] - 1] + slots[i] * 10 + starts[i];
+                }
+            }
+            void forward_batch_prefill_logits(
+                const int32_t* toks, const int* offs, const int* lens,
+                const int* slots, const int* starts, int K, int T_total, std::vector<float>& logits_flat) {
+                ++logits_calls;
+                last_K = K;
+                last_T = T_total;
+                constexpr int V = 8;
+                logits_flat.assign((size_t)K * V, 0.0f);
+                for (int i = 0; i < K; ++i) {
+                    const int win = (toks[offs[i] + lens[i] - 1] + slots[i] + starts[i]) % V;
+                    logits_flat[(size_t)i * V + (size_t)win] = 5.0f;
+                }
+            }
+        };
+
+        MockBatchPrefillModel m;
+        EXPECT_TRUE(ink::batch_prefill_enabled_compat(m));
+        EXPECT_EQ(ink::batch_prefill_max_seqs_compat(m), 8);
+
+        const int32_t toks[5] = {10, 11, 20, 21, 22};
+        const int offs[2] = {0, 2};
+        const int lens[2] = {2, 3};
+        const int slots[2] = {1, 3};
+        const int starts[2] = {0, 4};
+        int32_t out_toks[2] = {0, 0};
+        ink::forward_batch_prefill_greedy_compat(m, toks, offs, lens, slots, starts, 2, 5, out_toks);
+        EXPECT_EQ(m.greedy_calls, 1);
+        EXPECT_EQ(m.last_K, 2);
+        EXPECT_EQ(m.last_T, 5);
+        EXPECT_EQ(out_toks[0], 11 + 10 + 0);
+        EXPECT_EQ(out_toks[1], 22 + 30 + 4);
+
+        std::vector<float> logits_flat;
+        ink::forward_batch_prefill_logits_compat(m, toks, offs, lens, slots, starts, 2, 5, logits_flat);
+        EXPECT_EQ(m.logits_calls, 1);
+        EXPECT_EQ(logits_flat.size(), 16u);
+        EXPECT_EQ(ink::argmax_token(logits_flat.data(), 8), (11 + 1 + 0) % 8);
+        EXPECT_EQ(ink::argmax_token(logits_flat.data() + 8, 8), (22 + 3 + 4) % 8);
+
+        m.enabled = false;
+        EXPECT_TRUE(!ink::batch_prefill_enabled_compat(m));
+    });
     run_test("muse_glimmer_vision_config_parse", []() {
         const auto root = json::parse(R"({
             "model_type": "muse_glimmer",

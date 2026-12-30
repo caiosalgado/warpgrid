@@ -11,7 +11,9 @@
 #include "speculative_driver.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +64,109 @@ inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, in
         }
     }
     return false;
+}
+
+template <typename M>
+inline bool batch_prefill_enabled_compat(const M& model) {
+    if constexpr (requires(const M& m) {
+        { m.batch_prefill_enabled() } -> std::convertible_to<bool>;
+        { m.batch_prefill_max_seqs() } -> std::convertible_to<int>;
+    }) {
+        return model.batch_prefill_enabled();
+    }
+    return false;
+}
+
+// Controls admission of whole short requests only. Never resize model buffers,
+// split a request or hold a lone arrival waiting for a batch.
+struct ExactPrefillPolicy {
+    int tokens = 0;
+    bool yield = false;
+
+    static bool eligible(bool has_images, bool host_logits, bool grammar) {
+        return !has_images && !host_logits && !grammar;
+    }
+
+    static ExactPrefillPolicy parse(const char* budget, const char* interleave) {
+        const bool enabled = interleave && std::strcmp(interleave, "1") == 0;
+        if (!budget || !*budget || std::strcmp(budget, "0") == 0) return {0, enabled};
+        const char* end = budget + std::strlen(budget);
+        int n = 0;
+        auto r = std::from_chars(budget, end, n);
+        if (r.ec != std::errc{} || r.ptr != end || n < 2) return {};
+        return {n, enabled};
+    }
+
+    template <typename M>
+    static ExactPrefillPolicy load(const M& model) {
+        if constexpr (requires { model.batch_prefill_mode == M::MgBatchPrefillMode::Exact; }) {
+            if (batch_prefill_enabled_compat(model) &&
+                model.batch_prefill_mode == M::MgBatchPrefillMode::Exact) {
+                return parse(std::getenv("WARPGRID_MG_PREFILL_GROUP_TOKENS"),
+                             std::getenv("WARPGRID_MG_PREFILL_YIELD_DECODE"));
+            }
+        }
+        return {};
+    }
+
+    PrefillStop begin_round(int chunk, int limit, bool decoding) const {
+        return PrefillStop(chunk, limit, decoding, yield);
+    }
+
+    static bool defer_long(const PrefillStop& stop, bool fresh, int done, int max_chunks) {
+        return done >= max_chunks || (fresh && !stop.long_first());
+    }
+
+    static bool use_batch(int count) { return count >= 2; }
+
+    int cap(int capacity, const PrefillStop& stop) const {
+        if (yield && stop.long_first()) return 0;
+        return stop.left(tokens ? std::min(tokens, capacity) : capacity);
+    }
+
+    bool fits(int cap, int used, int next) const {
+        return next > 0 && next <= cap - used;
+    }
+
+    static int decode_steps(bool yielded, size_t pending) {
+        return (!yielded && pending == 1) ? 4 : 1;
+    }
+
+    bool should_yield(int waits, bool ready, bool pending) const {
+        return yield && ready && pending && waits < PrefillStop::kMaxWaits;
+    }
+};
+
+template <typename M>
+inline int batch_prefill_max_seqs_compat(const M& model) {
+    if constexpr (requires(const M& m) {
+        { m.batch_prefill_max_seqs() } -> std::convertible_to<int>;
+    }) {
+        return model.batch_prefill_max_seqs();
+    }
+    return 0;
+}
+
+template <typename M>
+inline void forward_batch_prefill_greedy_compat(
+    M& model, const int32_t* toks, const int* offs, const int* lens,
+    const int* slots, const int* starts, int K, int T_total, int32_t* out_toks) {
+    if constexpr (requires(M& m) {
+        m.forward_batch_prefill_greedy(toks, offs, lens, slots, starts, K, T_total, out_toks);
+    }) {
+        model.forward_batch_prefill_greedy(toks, offs, lens, slots, starts, K, T_total, out_toks);
+    }
+}
+
+template <typename M>
+inline void forward_batch_prefill_logits_compat(
+    M& model, const int32_t* toks, const int* offs, const int* lens,
+    const int* slots, const int* starts, int K, int T_total, std::vector<float>& logits_flat) {
+    if constexpr (requires(M& m) {
+        m.forward_batch_prefill_logits(toks, offs, lens, slots, starts, K, T_total, logits_flat);
+    }) {
+        model.forward_batch_prefill_logits(toks, offs, lens, slots, starts, K, T_total, logits_flat);
+    }
 }
 
 template <typename M, typename ImagesT>
@@ -127,7 +232,17 @@ class OpenAIServer : public HttpServerBase {
     mutable std::once_flag json_vocab_once_;
     JsonSchemaVocabIndex json_vocab_index_;
 
+#ifdef WARPGRID_BENCH_COHORT
+    // Diagnostic binary only. Never write prompt text, token IDs or logits.
+    static long long cohort_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+#endif
     struct RequestState : public RequestChannel {
+#ifdef WARPGRID_BENCH_COHORT
+        int cohort_id = -1;
+#endif
         uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
         std::vector<int64_t> cache_keys;
@@ -234,6 +349,11 @@ class OpenAIServer : public HttpServerBase {
         run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0);
+        const bool retain_slot_prefix = [&]() {
+            if constexpr (requires { { model_.retain_inplace_prefix() } -> std::convertible_to<bool>; })
+                return bool(model_.retain_inplace_prefix());
+            return true;
+        }();
         int inplace_max_trunc = 0;
         if constexpr (requires(const ModelT& m) { m.inplace_prefix_max_truncate(); }) {
             inplace_max_trunc = model_.inplace_prefix_max_truncate();
@@ -536,7 +656,7 @@ class OpenAIServer : public HttpServerBase {
                     (unsigned long long)r->req_id, r->pos, r->cached_tokens, r->prompt_ids.size());
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
-            if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
+            if (!(use_inplace_cache && retain_slot_prefix && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;
@@ -756,6 +876,11 @@ class OpenAIServer : public HttpServerBase {
             vcap_cost_tracker.set_dense_prior(true);
         }
         int long_prompt_waits = 0;
+        const auto group_policy = ExactPrefillPolicy::load(model_);
+        int group_waits = 0;
+        if (group_policy.tokens || group_policy.yield)
+            std::fprintf(stderr, "[warpgrid] exact prefill group_tokens=%d yield_decode=%d\n",
+                         group_policy.tokens, int(group_policy.yield));
 
         while (!stop_worker_) {
             {
@@ -814,6 +939,19 @@ class OpenAIServer : public HttpServerBase {
                                              prefix_cache.total_blocks());
                 }
                 if (active.empty() && pending_.empty() && !pending_reap_.empty()) continue;
+#ifdef WARPGRID_BENCH_COHORT
+                // Bound the wait even if a benchmark client disconnects. The
+                // analyzer rejects a partial or misordered cohort.
+                if (active.empty() && !pending_.empty() && pending_.front()->cohort_id >= 0) {
+                    sched_cv_.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return stop_worker_ || pending_.size() >= 16;
+                    });
+                    if (stop_worker_) break;
+                    for (const auto& queued : pending_)
+                        std::fprintf(stderr, "[cohort] Q %lld %d %llu\n", cohort_us(), queued->cohort_id,
+                                     static_cast<unsigned long long>(queued->req_id));
+                }
+#endif
                 prune_cancelled_pending_locked(pending_);
                 const bool pc_enabled = (model_.num_snapshots > 0 && model_.num_kv_blocks > 0);
                 const bool is_draining = draining_.load(std::memory_order_acquire);
@@ -999,6 +1137,12 @@ class OpenAIServer : public HttpServerBase {
                         model_.set_slot_block_table(admitted_slot, slot_blocks[admitted_slot].data(),
                                                     (int)slot_blocks[admitted_slot].size());
                     }
+#ifdef WARPGRID_BENCH_COHORT
+                    if (req->cohort_id >= 0)
+                        std::fprintf(stderr, "[cohort] A %lld %d %llu %d %zu %d %u\n",
+                                     cohort_us(), req->cohort_id, static_cast<unsigned long long>(req->req_id),
+                                     admitted_slot, req->prompt_ids.size(), req->cached_tokens, req->seed);
+#endif
                     active.push_back(req);
                     admitting_req.reset();
                     metrics_.on_dequeue();
@@ -1036,7 +1180,7 @@ class OpenAIServer : public HttpServerBase {
             if constexpr (requires(const ModelT& m) { m.prefill_tokens_while_decoding(); }) {
                 stop_limit = model_.prefill_tokens_while_decoding();
             }
-            PrefillStop stop(chunk, stop_limit, decoding_cnt > 0);
+            auto stop = group_policy.begin_round(chunk, stop_limit, decoding_cnt > 0);
 
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
@@ -1343,6 +1487,154 @@ class OpenAIServer : public HttpServerBase {
                 }
                 return tokens;
             };
+            bool yield_to_decode = false;
+            if (batch_prefill_enabled_compat(model_) && !has_active_leader()) {
+                int mega_chunk_bp = chunk;
+                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                    mega_chunk_bp = model_.prefill_mega_chunk_size();
+                }
+                const int bp_chunk_cap = std::min(mega_chunk_bp, stop.chunk(mega_chunk_bp));
+                const int bp_max_seqs = batch_prefill_max_seqs_compat(model_);
+                const int min_suffix_rows_bp = model_min_suffix_rows();
+                while (bp_max_seqs >= 2 && bp_chunk_cap >= 2) {
+                    const int group_cap = group_policy.cap(bp_chunk_cap, stop);
+                    if (group_cap < 2) break;
+                    struct BpCand {
+                        size_t active_idx = 0;
+                        int p = 0;
+                        int n = 0;
+                    };
+                    std::vector<BpCand> cands;
+                    std::vector<int32_t> bp_tokens;
+                    std::vector<int> bp_offsets;
+                    std::vector<int> bp_lens;
+                    std::vector<int> bp_slots;
+                    std::vector<int> bp_starts;
+                    int T_total = 0;
+                    bool need_logits_any = false;
+                    const int unread_short = unread_short_tokens();
+                    for (size_t i = 0; i < active.size(); ++i) {
+                        if ((int)cands.size() >= bp_max_seqs) break;
+                        auto& r = active[i];
+                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed)) continue;
+                        if (r->can_commit_ds || r->slot_id < 0) continue;
+                        if (!group_policy.eligible(!r->images.empty(), r->needs_host_logits(), r->grammar_active())) continue;
+                        const int plen = (int)r->prompt_ids.size();
+                        const int rem = plen - r->pos;
+                        if (rem <= 0 || rem > stop.short_prompt() || rem > bp_chunk_cap) continue;
+                        if (r->cp_shared > 0 && r->pos < r->cp_shared) continue;
+                        if (!stop.allows(rem, unread_short)) continue;
+                        const int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
+                        if (next_cp > 0) continue;
+                        ExactDecoderSuffixPlan splan = plan_exact_decoder_suffix_chunk(
+                            r->pos, bp_chunk_cap, plen, 0, min_suffix_rows_bp,
+                            r->decoder_suffix_origin, true, kKvBlockSize);
+                        if (splan.encoder_only || r->pos + splan.chunk_len != plen) continue;
+                        if constexpr (requires { model_.batch_prefill_slice_supported(splan.chunk_len); }) {
+                            if (!model_.batch_prefill_slice_supported(splan.chunk_len)) continue;
+                        }
+                        if (!group_policy.fits(group_cap, T_total, splan.chunk_len)) {
+                            // Keep FIFO among eligible requests on the bounded path.
+                            if (group_policy.tokens) break;
+                            continue;
+                        }
+                        cands.push_back({i, r->pos, splan.chunk_len});
+                        bp_offsets.push_back(T_total);
+                        bp_lens.push_back(splan.chunk_len);
+                        bp_slots.push_back(r->slot_id);
+                        bp_starts.push_back(r->pos);
+                        bp_tokens.insert(bp_tokens.end(),
+                                         r->prompt_ids.begin() + r->pos,
+                                         r->prompt_ids.begin() + r->pos + splan.chunk_len);
+                        T_total += splan.chunk_len;
+                        if (r->temperature > 0.0f) need_logits_any = true;
+                    }
+                    const int K = (int)cands.size();
+                    if (!group_policy.use_batch(K)) break;
+
+                    std::vector<int32_t> bp_out(K, 0);
+                    if (!need_logits_any) {
+                        forward_batch_prefill_greedy_compat(
+                            model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
+                            bp_slots.data(), bp_starts.data(), K, T_total, bp_out.data());
+                    } else {
+                        std::vector<float> bp_logits;
+                        forward_batch_prefill_logits_compat(
+                            model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
+                            bp_slots.data(), bp_starts.data(), K, T_total, bp_logits);
+                        const int V_stride = (int)(bp_logits.size() / (size_t)K);
+                        const int V_sample = std::min(V_stride, model_.cfg.unpadded_vocab_size);
+                        for (int ci = 0; ci < K; ++ci) {
+                            auto& r = active[cands[ci].active_idx];
+                            float* row = bp_logits.data() + (size_t)ci * (size_t)V_stride;
+                            if (r->temperature > 0.0f) {
+                                bp_out[ci] = sample_token(
+                                    row, V_sample, r->temperature, r->top_p, r->rng,
+                                    model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+                            } else {
+                                bp_out[ci] = argmax_token(row, V_sample);
+                            }
+                        }
+                    }
+
+                    std::vector<size_t> finished_indices;
+                    for (int ci = 0; ci < K; ++ci) {
+                        auto& r = active[cands[ci].active_idx];
+                        const int p = cands[ci].p;
+                        const int n = cands[ci].n;
+#ifdef WARPGRID_BENCH_COHORT
+                        if (r->cohort_id >= 0)
+                            std::fprintf(stderr, "[cohort] P %lld %d %d %d %d %d %d\n", cohort_us(),
+                                         r->cohort_id, r->slot_id, p, n, K, ci);
+#endif
+                        const int32_t first_tok = bp_out[ci];
+                        if (use_inplace_cache) {
+                            const auto& cvec = r->cache_keys;
+                            slot_inplace_toks[r->slot_id].insert(
+                                slot_inplace_toks[r->slot_id].end(),
+                                cvec.begin() + p,
+                                cvec.begin() + p + n);
+                        }
+                        stop.read(n, false);
+                        r->pos = p + n;
+                        r->prefill_done = true;
+                        r->last_tok = first_tok;
+                        r->think_tracker.on_token(first_tok);
+                        r->pap_ace.on_token(first_tok);
+                        r->dry_tracker.on_token(first_tok);
+                        r->penalty_tracker.on_token(first_tok);
+                        if (r->grammar) r->grammar->on_token(first_tok);
+                        r->generated = 1;
+                        r->push_token(first_tok);
+                        publish_slot(r);
+                        defer_heavy_for_ttft = true;
+                        stop.slot_writes();
+                        if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
+#ifdef WARPGRID_BENCH_COHORT
+                            if (r->cohort_id >= 0)
+                                std::fprintf(stderr, "[cohort] F %lld %d 1 %d\n", cohort_us(),
+                                             r->cohort_id, int(!tok_.is_stop_token(first_tok)));
+#endif
+                            finished_indices.push_back(cands[ci].active_idx);
+                        }
+                    }
+                    for (auto it = finished_indices.rbegin(); it != finished_indices.rend(); ++it) {
+                        auto& r = active[*it];
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)(*it));
+                    }
+                    if (group_policy.yield) {
+                        const auto ready = std::count_if(active.begin(), active.end(),
+                            [](const auto& r) { return r->prefill_done; });
+                        yield_to_decode = group_policy.should_yield(
+                            group_waits, ready > 0, size_t(ready) < active.size());
+                        if (yield_to_decode) break;
+                    }
+                }
+            }
+            // Bound deferral of the ordinary path (including non-batchable requests).
+            group_waits = yield_to_decode ? group_waits + 1 : 0;
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
@@ -1351,13 +1643,14 @@ class OpenAIServer : public HttpServerBase {
                     finish_active_at(idx);
                     continue;
                 }
+                if (yield_to_decode) { ++idx; continue; }
                 int plen = (int)r->prompt_ids.size();
 
                 int rem = plen - r->pos;
                 bool is_tiny = (rem <= stop.short_prompt());
                 bool is_leader = (r->cp_shared > 0 && r->pos < r->cp_shared);
                 if (!is_tiny) {
-                    if (heavy_chunks_done >= max_heavy_chunks || (defer_heavy_for_ttft && !stop.long_first())) { ++idx; continue; }
+                    if (group_policy.defer_long(stop, defer_heavy_for_ttft, heavy_chunks_done, max_heavy_chunks)) { ++idx; continue; }
                     if (has_active_leader() && !is_leader) { ++idx; continue; }
                 }
                 if (!stop.allows(rem, unread_short_tokens())) { ++idx; continue; }
@@ -1450,6 +1743,11 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
+#ifdef WARPGRID_BENCH_COHORT
+                if (r->cohort_id >= 0)
+                    std::fprintf(stderr, "[cohort] P %lld %d %d %d %d 1 0\n", cohort_us(),
+                                 r->cohort_id, r->slot_id, p, n);
+#endif
                 stop.read(n, !is_tiny);
                 p += n;
                 r->pos = p;
@@ -1475,6 +1773,11 @@ class OpenAIServer : public HttpServerBase {
                     defer_heavy_for_ttft = true;
                     stop.slot_writes();
                     if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
+#ifdef WARPGRID_BENCH_COHORT
+                        if (r->cohort_id >= 0)
+                            std::fprintf(stderr, "[cohort] F %lld %d 1 %d\n", cohort_us(),
+                                         r->cohort_id, int(!tok_.is_stop_token(first_tok)));
+#endif
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.erase(active.begin() + (ptrdiff_t)idx);
@@ -2689,7 +2992,7 @@ class OpenAIServer : public HttpServerBase {
             // 4. Parallel continuous-batching decode step across ALL ready-to-decode sequences!
             // When prefilling slots are interleaved, run up to 4 decode steps per chunk so newly
             // finished cache-hit requests emit their first visible token immediately and stream smoothly.
-            int decode_burst = (any_prefilling && (active.size() - dec_indices.size()) <= 1) ? 4 : 1;
+            const int decode_burst = group_policy.decode_steps(yield_to_decode, active.size() - dec_indices.size());
             for (int step = 0; step < decode_burst; ++step) {
                 std::vector<size_t> batch_idx;
                 batch_idx.reserve(active.size());
@@ -2827,6 +3130,16 @@ class OpenAIServer : public HttpServerBase {
                 }
                 double plain_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_plain0).count();
+#ifdef WARPGRID_BENCH_COHORT
+                if (active[batch_idx[0]]->cohort_id >= 0) {
+                    std::string rows;
+                    for (int b = 0; b < B; ++b) {
+                        rows += " " + std::to_string(active[batch_idx[b]]->cohort_id)
+                              + ":" + std::to_string(h_slots[b]) + ":" + std::to_string(h_pos[b]);
+                    }
+                    std::fprintf(stderr, "[cohort] D %lld %.6f %d%s\n", cohort_us(), plain_ms, B, rows.c_str());
+                }
+#endif
                 if (model_.draft_k > 0) {
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[batch_idx[b]];
@@ -2873,6 +3186,11 @@ class OpenAIServer : public HttpServerBase {
                     r->push_token(r->last_tok);
                     publish_slot(r, false);
                     if (tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens) {
+#ifdef WARPGRID_BENCH_COHORT
+                        if (r->cohort_id >= 0)
+                            std::fprintf(stderr, "[cohort] F %lld %d %d %d\n", cohort_us(),
+                                         r->cohort_id, r->generated, int(!tok_.is_stop_token(r->last_tok)));
+#endif
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.erase(active.begin() + (ptrdiff_t)ai);
@@ -3327,6 +3645,12 @@ class OpenAIServer : public HttpServerBase {
             if (!send_sse_headers(fd, extra_hdr)) return;
         }
 
+#ifdef WARPGRID_BENCH_COHORT
+        if (req.contains("wg_bench_id") && req["wg_bench_id"].is_number()) {
+            const auto id = req["wg_bench_id"].as_i64(-1);
+            if (id >= 0 && id < 16 && req["wg_bench_id"].num == id) st->cohort_id = static_cast<int>(id);
+        }
+#endif
         if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st, api_fmt)) {
             return;
         }
