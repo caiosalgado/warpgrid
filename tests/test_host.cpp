@@ -48443,6 +48443,28 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue(nullptr));
         EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_verify_fast_epilogue("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_verify_fast_epilogue("2"));
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("   "), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("-2"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("abc"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("2x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("5"), 2);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2("1x"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_gate_up_sk2("1"));
+        EXPECT_TRUE(ink::muse_glimmer_gate_up_sk2_eligible(true, true, 16, 19968, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_gate_up_sk2_eligible(true, true, 2, 19968, 512));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(false, true, 16, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, false, 16, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 1, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 17, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 16, 19968, 256));
         EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior(nullptr));
         EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_vcap_dense_prior("1"));
@@ -48452,6 +48474,9 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, false, true), 32);
         EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(8, true, true), 8);
         EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(0, true, true), 0);
+        // W4A decoupled exact mode=2 keeps SWA splits=32 (layer_aware = (mode == 1) -> false)
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, (2 == 1)), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, (1 == 1)), 16);
 
         EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 16, 6656, 19968));
         EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 2, 6656, 9984));
@@ -48526,7 +48551,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!df2_off.fix_swa);
         EXPECT_TRUE(!df2_off.fast_commit);
 
-        const auto df2_on = ink::muse_glimmer_df2_opts_from_strings("1", "1", "1", "1", "1", "1", "1", "1", "1");
+        const auto df2_on = ink::muse_glimmer_df2_opts_from_strings("1", "1", "1", "1", "1", "1", "1", "1", "2", "1");
         EXPECT_TRUE(df2_on.full_vocab);
         EXPECT_TRUE(df2_on.splitv_topk16);
         EXPECT_TRUE(df2_on.select_par);
@@ -48534,6 +48559,8 @@ int main(int argc, char** argv) {
         EXPECT_EQ(df2_on.coal256_pipe_mode, 1);
         EXPECT_TRUE(df2_on.coal256_pipe);
         EXPECT_TRUE(df2_on.coal256_v2);
+        EXPECT_TRUE(df2_on.gate_up_sk2);
+        EXPECT_EQ(df2_on.verify_fast_epilogue_mode, 2);
         EXPECT_TRUE(df2_on.verify_fast_epilogue);
         EXPECT_TRUE(df2_on.fix_swa);
         EXPECT_TRUE(df2_on.fast_commit);
@@ -48568,12 +48595,30 @@ int main(int argc, char** argv) {
         EXPECT_EQ(t1_override.attn_fast, 2);
         EXPECT_EQ(t1_override.gemv_fast, 0);
         EXPECT_TRUE(t1_override.argmax_par);
+        const auto t1_w4d = ink::muse_glimmer_t1_exact_resolve(0, 3, -1, -1);
+        EXPECT_EQ(t1_w4d.attn_fast, 3);
+        EXPECT_EQ(t1_w4d.gemv_fast, 0);
+        EXPECT_TRUE(!t1_w4d.argmax_par);
+        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 3);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(0), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(1), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(2), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(3), 48);
 
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 1));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 3));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 0));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(2, 32, 2, 128, 1));
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 2), 32);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 1), 8);
+        // W4D T1_ATTN_FAST=3: S=48 for both SWA and Full layers (192 blocks = 1.02 waves on 188 SMs)
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, false, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 1023, 2048, false, true, 48, 3), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 511, 2048, false, true, 48, 3), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 255, 2048, false, true, 48, 3), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 3), 32); // caps to max_splits
         const auto p_lin = ink::muse_glimmer_t1_gemv_plan(ink::MuseGlimmerT1GemvOp::Linear, 6656, 19968, 188);
         EXPECT_EQ(p_lin.rows_per_warp, 2);
         EXPECT_TRUE(p_lin.warps_per_block >= 4 && p_lin.warps_per_block <= 18);
@@ -48591,8 +48636,8 @@ int main(int argc, char** argv) {
     run_test("dflash2_muse_glimmer_c1_opts_defaults_and_full_vocab", []() {
         const auto o = ink::muse_glimmer_df2_opts_from_strings(nullptr, nullptr, nullptr, nullptr, nullptr);
         EXPECT_TRUE(!o.full_vocab && !o.splitv_topk16 && !o.select_par && !o.tc_attn &&
-                    !o.coal256_pipe && o.coal256_pipe_mode == 0 && !o.coal256_v2 &&
-                    !o.verify_fast_epilogue && !o.fix_swa && !o.fast_commit);
+                    !o.coal256_pipe && o.coal256_pipe_mode == 0 && !o.coal256_v2 && !o.gate_up_sk2 &&
+                    !o.verify_fast_epilogue && o.verify_fast_epilogue_mode == 0 && !o.fix_swa && !o.fast_commit);
         EXPECT_TRUE(ink::muse_glimmer_df2_use_full_vocab(true, 202048, true, true));
         EXPECT_TRUE(ink::muse_glimmer_df2_tc_attn_eligible(16, 16, 32, 8, 128));
     });

@@ -65,6 +65,7 @@ public:
     bool use_cuda_graph = true;
     int coal256_pipe_mode = 0;
     bool use_coal256_v2 = false;
+    bool use_gate_up_sk2 = false;
     bool use_verify_fast_epilogue = false;
     bool use_df2_tc_attn = false;
     bool use_full_vocab = false;
@@ -89,6 +90,8 @@ public:
     int topk_part_max_rows = 0;
     float* d_tc_splitk_scratch = nullptr;
     size_t tc_splitk_scratch_floats = 0;
+    float* d_gate_up_splitk = nullptr;
+    size_t gate_up_splitk_floats = 0;
     __half* d_a_half_scaled = nullptr;
     __half* d_mlp_half_scaled = nullptr;
     int max_a_half_k_ = 0;

@@ -104,7 +104,9 @@ void launch_mg_nvfp4_gate_up_swiglu(
     int sm_count = 188,
     const __half* x_half_scaled = nullptr,
     __half* out_half_scaled = nullptr,
-    bool coal256_v2 = false);
+    bool coal256_v2 = false,
+    float* gate_up_splitk_buf = nullptr,
+    size_t gate_up_splitk_floats = 0);
 
 void launch_mg_quant_bf16_to_nvfp4_rowwise(
     const __nv_bfloat16* x,
@@ -126,7 +128,9 @@ void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
     int M,
     int inter,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* gate_up_splitk_buf = nullptr,
+    size_t gate_up_splitk_floats = 0);
 
 void launch_mg_nvfp4_w4a4_tc_gemm(
     const uint8_t* x_fp4,

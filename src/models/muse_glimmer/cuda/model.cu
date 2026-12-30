@@ -384,8 +384,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
     coal256_pipe_mode = muse_glimmer_parse_coal256_pipe_mode(std::getenv("WARPGRID_MG_COAL256_PIPE"));
     use_coal256_v2 = muse_glimmer_parse_coal256_v2(std::getenv("WARPGRID_MG_COAL256_V2"));
+    use_gate_up_sk2 = muse_glimmer_parse_gate_up_sk2(std::getenv("WARPGRID_MG_GATE_UP_SK2"));
     use_ffn_w4a4_tc = has_sm120_tc && muse_glimmer_parse_ffn_w4a4_tc(std::getenv("WARPGRID_MG_FFN_W4A4_TC"));
-    use_verify_fast_epilogue = muse_glimmer_parse_verify_fast_epilogue(
+    verify_fast_epilogue_mode = muse_glimmer_parse_verify_fast_epilogue_mode(
         std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"));
     use_vcap_dense_prior = muse_glimmer_parse_vcap_dense_prior(
         std::getenv("WARPGRID_MG_VCAP_DENSE_PRIOR"));
@@ -797,7 +798,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         d_ffn_act_fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(16u * (size_t)(I >> 1)));
         d_ffn_act_sc = reinterpret_cast<uint8_t*>(gpu_alloc(16u * (size_t)(I >> 4)));
     }
-    if (use_verify_fast_epilogue) {
+    if (use_gate_up_sk2 && (use_coal256_v2 || use_ffn_w4a4_tc)) {
+        gate_up_splitk_floats_ = 4u * 16u * (size_t)I;
+        d_gate_up_splitk = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * gate_up_splitk_floats_));
+    }
+    if (verify_fast_epilogue_mode > 0) {
         if (cfg.head_dim == 128 && cfg.rope_theta > 0.0f) {
             const int half = cfg.head_dim >> 1;
             std::vector<float> h_inv((size_t)half);
@@ -826,7 +831,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
     attn_splitk.max_rows = std::max(kMgAttnSplitkMaxT, max_slots);
     attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
-    attn_splitk.max_splits = kMgAttnMaxSplits;
+    attn_splitk.max_splits = muse_glimmer_cuda_attn_splitk_max_splits(t1_exact.attn_fast);
     const size_t attn_ml_elems = (size_t)attn_splitk.max_rows * (size_t)attn_splitk.max_Hq * (size_t)attn_splitk.max_splits;
     attn_splitk.m = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
     attn_splitk.l = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
@@ -950,18 +955,18 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
             use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF");
-    if (coal256_pipe_mode > 0 || use_coal256_v2 || use_ffn_w4a4_tc ||
-        use_verify_fast_epilogue || use_vcap_dense_prior ||
+    if (coal256_pipe_mode > 0 || use_coal256_v2 || use_gate_up_sk2 || use_ffn_w4a4_tc ||
+        verify_fast_epilogue_mode > 0 || use_vcap_dense_prior ||
         verify_splitk_tc_splits > 0 ||
         use_verify_argmax_par || use_df2_fast_commit || t1_exact.any_enabled() ||
         decode_lt_lm_head_min_b != 4) {
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer C1 opt-in stack (SMs=%d): coal256_pipe=%d, coal256_v2=%d, "
-                "ffn_w4a4_tc=%d, verify_fast_epilogue=%d, vcap_dense_prior=%d, verify_splitk_tc=%d, "
+                "gate_up_sk2=%d, ffn_w4a4_tc=%d, verify_fast_epilogue=%d, vcap_dense_prior=%d, verify_splitk_tc=%d, "
                 "verify_argmax_par=%d, df2_fast_commit=%d, decode_lt_lm_head_min_b=%d, "
                 "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0,
-                use_ffn_w4a4_tc ? 1 : 0, use_verify_fast_epilogue ? 1 : 0, use_vcap_dense_prior ? 1 : 0,
+                use_gate_up_sk2 ? 1 : 0, use_ffn_w4a4_tc ? 1 : 0, verify_fast_epilogue_mode, use_vcap_dense_prior ? 1 : 0,
                 verify_splitk_tc_splits,
                 use_verify_argmax_par ? 1 : 0, use_df2_fast_commit ? 1 : 0, decode_lt_lm_head_min_b,
                 t1_exact.attn_fast, t1_exact.gemv_fast, t1_exact.argmax_par ? 1 : 0);
@@ -1941,8 +1946,9 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta,
                 cfg.rms_norm_eps, cfg.qk_scale_factor, stream, rope_lut);
 
+            const bool fast_epilogue = (verify_fast_epilogue_mode > 0);
             const int layer_verify_splits = muse_glimmer_verify_splitk_tc_layer_splits(
-                verify_splitk_tc_splits, lw.is_sliding, use_verify_fast_epilogue);
+                verify_splitk_tc_splits, lw.is_sliding, verify_fast_epilogue_mode == 1);
 
             if (kvqsa_loaded_ && lw.has_kvqsa &&
                 l < (int)slots[slot_id].kvqsa_k_tails.size() && slots[slot_id].kvqsa_k_tails[l]) {
@@ -1998,7 +2004,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                         d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                         d_attn_out, &attn_splitk, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
                         lw.is_sliding ? cfg.sliding_window : 0, layer_verify_splits, stream,
-                        use_verify_fast_epilogue);
+                        fast_epilogue);
                 } else {
                     launch_mg_attn_gated(
                         d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
@@ -2011,7 +2017,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                     d_attn_out, &attn_splitk, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
                     lw.is_sliding ? cfg.sliding_window : 0, layer_verify_splits, stream,
-                    use_verify_fast_epilogue);
+                    fast_epilogue);
             } else {
                 launch_mg_attn_gated(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
@@ -2055,8 +2061,11 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
                     lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
                     d_ffn_act_fp4, d_ffn_act_sc, nullptr,
-                    T, I, D, stream);
+                    T, I, D, stream,
+                    use_gate_up_sk2 ? d_gate_up_splitk : nullptr,
+                    use_gate_up_sk2 ? gate_up_splitk_floats_ : 0u);
             } else if (T <= 16 && !use_mlp_nvfp4) {
+                const bool use_gu_sk2 = use_v2_T && use_gate_up_sk2 && d_gate_up_splitk != nullptr;
                 launch_mg_nvfp4_gate_up_swiglu(
                     d_norm,
                     lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
@@ -2064,7 +2073,9 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_mlp_act, T, I, D, stream, coal256_pipe_mode, (T == 1) ? t1_exact.gemv_fast : 0, sm_count_,
                     use_v2_T ? d_a_half_scaled : nullptr,
                     use_v2_T ? d_mlp_half_scaled : nullptr,
-                    use_v2_T);
+                    use_v2_T,
+                    use_gu_sk2 ? d_gate_up_splitk : nullptr,
+                    use_gu_sk2 ? gate_up_splitk_floats_ : 0u);
             } else if (use_mlp_nvfp4) {
                 linear_proj_nvfp4_lt(T, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);
                 linear_proj_nvfp4_lt(T, d_norm, lw.mlp_up_proj, d_mlp_up, true);
@@ -2098,7 +2109,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
 
         int inline_tap_ti = -1;
         __nv_bfloat16* inline_tap_dst = nullptr;
-        if (use_verify_fast_epilogue && df2.loaded && d_aux_taps) {
+        if (verify_fast_epilogue_mode > 0 && df2.loaded && d_aux_taps) {
             const size_t aux_off = (size_t)std::max(0, aux_tok_offset);
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
                 if (muse_glimmer_dflash2_tap_layer_idx(df2.target_layer_ids[ti]) == l) {
@@ -2171,7 +2182,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
             const bool do_fused_argmax =
                 fused_greedy_argmax && all_logits &&
                 muse_glimmer_fused_lm_head_argmax_eligible(
-                    use_verify_fast_epilogue, decode_lt_lm_head_min_b, M_logits, cfg.vocab_size, D,
+                    verify_fast_epilogue_mode > 0, decode_lt_lm_head_min_b, M_logits, cfg.vocab_size, D,
                     lm_head.global_scale, cfg.output_multiplier) &&
                 d_lm_argmax_part_v != nullptr && d_lm_argmax_part_i != nullptr;
             if (do_fused_argmax) {
@@ -3725,7 +3736,7 @@ void MuseGlimmerModel::forward_verify_greedy_impl(
     }
     const bool use_fused_lm_argmax =
         muse_glimmer_fused_lm_head_argmax_eligible(
-            use_verify_fast_epilogue, decode_lt_lm_head_min_b, L, cfg.vocab_size, cfg.hidden_size,
+            verify_fast_epilogue_mode > 0, decode_lt_lm_head_min_b, L, cfg.vocab_size, cfg.hidden_size,
             lm_head.global_scale, cfg.output_multiplier) &&
         d_lm_argmax_part_v != nullptr && d_lm_argmax_part_i != nullptr;
     bool launched_graph = false;

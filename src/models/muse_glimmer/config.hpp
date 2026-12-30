@@ -345,6 +345,7 @@ inline size_t muse_glimmer_rocm_uma_vram_budget_bytes(
     return base;
 }
 static constexpr int kMgAttnMaxSplits = 32;
+static constexpr int kMgAttnT1FastMaxSplits = 48;
 static constexpr int kMgAttnSplitkMaxT = 16;
 
 inline constexpr int muse_glimmer_rocm_attn_num_splits(
@@ -532,16 +533,39 @@ inline bool muse_glimmer_parse_coal256_v2(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
+inline bool muse_glimmer_parse_gate_up_sk2(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
 inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
+inline int muse_glimmer_parse_verify_fast_epilogue_mode(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 0;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 0;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 0;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0' || v <= 0) return 0;
+    return (v >= 2) ? 2 : 1;
+}
+
 inline bool muse_glimmer_parse_verify_fast_epilogue(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_verify_fast_epilogue_mode(env_val) > 0;
 }
 
 inline bool muse_glimmer_parse_vcap_dense_prior(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline constexpr bool muse_glimmer_gate_up_sk2_eligible(
+    bool gate_up_sk2, bool coal256_v2, int M, int inter, int K) {
+    return gate_up_sk2 && coal256_v2 && M >= 2 && M <= 16 &&
+           inter > 0 && K >= 512 && (K & 255) == 0;
 }
 
 inline constexpr int muse_glimmer_verify_splitk_tc_layer_splits(
@@ -620,7 +644,7 @@ static constexpr int kMgT1ArgmaxSplits = 128;
 static constexpr int kMgVerifyArgmaxSplits = 12;
 
 struct MuseGlimmerT1ExactConfig {
-    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group HPW=2 + SWA S<=32
+    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group + SWA S<=32, 3=2-Q-group + SWA/Full S<=48
     int gemv_fast = 0;       // 0=OFF, 1=wave-matched T=1 NVFP4 GEMVs (0 bit_diff)
     bool argmax_par = false; // false=OFF, true=2-stage Split-V argmax + pinned H2D/D2H (0 bit_diff)
 
@@ -639,10 +663,14 @@ inline constexpr int muse_glimmer_t1_resolve_mode(int specific_val, int master_v
 inline constexpr MuseGlimmerT1ExactConfig muse_glimmer_t1_exact_resolve(
     int master_val, int attn_val, int gemv_val, int argmax_val) {
     MuseGlimmerT1ExactConfig c{};
-    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 2);
+    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 3);
     c.gemv_fast = muse_glimmer_t1_resolve_mode(gemv_val, master_val, 1);
     c.argmax_par = (muse_glimmer_t1_resolve_mode(argmax_val, master_val, 1) != 0);
     return c;
+}
+
+inline constexpr int muse_glimmer_cuda_attn_splitk_max_splits(int t1_attn_fast_mode) {
+    return (t1_attn_fast_mode >= 3) ? kMgAttnT1FastMaxSplits : kMgAttnMaxSplits;
 }
 
 inline int muse_glimmer_parse_opt_int_str(const char* ev) {
@@ -682,6 +710,20 @@ inline constexpr bool muse_glimmer_t1_attn_use_q2(
 inline constexpr int muse_glimmer_gqa_splitk_t1_num_splits(
     int Hkv, int pos_hint, int sliding_window,
     bool has_device_pos, bool has_scratch, int max_splits, int attn_fast_mode) {
+    if (attn_fast_mode >= 3 && has_scratch && Hkv > 0 && max_splits > 1) {
+        const int cap = (max_splits < kMgAttnT1FastMaxSplits) ? max_splits : kMgAttnT1FastMaxSplits;
+        if (!has_device_pos) {
+            const int eff_k = (sliding_window > 0 && pos_hint + 1 > sliding_window)
+                                  ? sliding_window
+                                  : (pos_hint + 1);
+            if (eff_k < 512) return 1;
+            int s = eff_k / 32;
+            if (s < 8) s = 8;
+            if (s > cap) s = cap;
+            return s;
+        }
+        return cap;
+    }
     if (attn_fast_mode >= 2 && sliding_window > 0 && has_scratch && Hkv > 0 && max_splits > 1) {
         const int cap = (max_splits < kMgAttnMaxSplits) ? max_splits : kMgAttnMaxSplits;
         if (!has_device_pos) {
@@ -788,7 +830,9 @@ struct MuseGlimmerDf2Opts {
     int coal256_pipe_mode = 0;    // WARPGRID_MG_COAL256_PIPE (default 0 OFF, 1 opt-in)
     bool coal256_pipe = false;    // coal256_pipe_mode > 0
     bool coal256_v2 = false;      // WARPGRID_MG_COAL256_V2 (default 0 OFF)
-    bool verify_fast_epilogue = false; // WARPGRID_MG_VERIFY_FAST_EPILOGUE (default 0 OFF)
+    bool gate_up_sk2 = false;     // WARPGRID_MG_GATE_UP_SK2 (default 0 OFF)
+    int verify_fast_epilogue_mode = 0; // WARPGRID_MG_VERIFY_FAST_EPILOGUE (0=OFF, 1=W3 SWA16, 2=exact SWA32)
+    bool verify_fast_epilogue = false; // verify_fast_epilogue_mode > 0
     bool fix_swa = false;         // WARPGRID_MG_DF2_FIX_SWA (default 0 OFF)
     bool fast_commit = false;     // WARPGRID_MG_DF2_FAST_COMMIT (default 0 OFF)
 };
@@ -802,7 +846,8 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     const char* fix_swa_env = nullptr,
     const char* fast_commit_env = nullptr,
     const char* coal256_v2_env = nullptr,
-    const char* verify_fast_epilogue_env = nullptr) {
+    const char* verify_fast_epilogue_env = nullptr,
+    const char* gate_up_sk2_env = nullptr) {
     MuseGlimmerDf2Opts o{};
     o.full_vocab = muse_glimmer_parse_env_flag(full_vocab_env, false);
     o.splitv_topk16 = muse_glimmer_parse_env_flag(splitv_topk16_env, false);
@@ -811,7 +856,9 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     o.coal256_pipe_mode = muse_glimmer_parse_coal256_pipe_mode(coal256_pipe_env);
     o.coal256_pipe = (o.coal256_pipe_mode > 0);
     o.coal256_v2 = muse_glimmer_parse_coal256_v2(coal256_v2_env);
-    o.verify_fast_epilogue = muse_glimmer_parse_verify_fast_epilogue(verify_fast_epilogue_env);
+    o.gate_up_sk2 = muse_glimmer_parse_gate_up_sk2(gate_up_sk2_env);
+    o.verify_fast_epilogue_mode = muse_glimmer_parse_verify_fast_epilogue_mode(verify_fast_epilogue_env);
+    o.verify_fast_epilogue = (o.verify_fast_epilogue_mode > 0);
     o.fix_swa = muse_glimmer_parse_df2_fix_swa(fix_swa_env);
     o.fast_commit = muse_glimmer_parse_df2_fast_commit(fast_commit_env);
     return o;
@@ -827,7 +874,8 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_env() {
         std::getenv("WARPGRID_MG_DF2_FIX_SWA"),
         std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"),
         std::getenv("WARPGRID_MG_COAL256_V2"),
-        std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"));
+        std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"),
+        std::getenv("WARPGRID_MG_GATE_UP_SK2"));
 }
 
 inline constexpr bool muse_glimmer_df2_use_full_vocab(

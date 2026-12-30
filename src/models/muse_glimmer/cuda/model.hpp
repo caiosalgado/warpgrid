@@ -172,8 +172,9 @@ public:
     bool use_cascade_prefix = true;
     int coal256_pipe_mode = 0;
     bool use_coal256_v2 = false;
+    bool use_gate_up_sk2 = false;
     bool use_ffn_w4a4_tc = false;
-    bool use_verify_fast_epilogue = false;
+    int verify_fast_epilogue_mode = 0;
     bool use_vcap_dense_prior = false;
     int verify_splitk_tc_splits = 0;
     bool use_verify_argmax_par = false;
@@ -253,6 +254,8 @@ public:
     float rope_inv_freq_theta_ = 0.0f;
     float* d_tc_splitk_scratch = nullptr;
     size_t tc_splitk_scratch_floats_ = 0;
+    float* d_gate_up_splitk = nullptr;
+    size_t gate_up_splitk_floats_ = 0;
     __half* d_a_half_scaled = nullptr;
     __half* d_mlp_half_scaled = nullptr;
     uint8_t* d_ffn_x_fp4 = nullptr;
