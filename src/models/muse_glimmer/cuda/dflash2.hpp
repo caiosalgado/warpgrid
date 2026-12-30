@@ -63,11 +63,13 @@ public:
     int max_slots = 4;
     bool loaded = false;
     bool use_cuda_graph = true;
-    bool use_coal256_pipe = false;
+    int coal256_pipe_mode = 0;
     bool use_df2_tc_attn = false;
     bool use_full_vocab = false;
     bool use_splitv_topk16 = false;
     bool use_select_par = false;
+    bool use_fix_swa = false;
+    bool use_fast_commit = false;
 
     std::vector<int> target_layer_ids = {1, 13, 25, 37, 49};
 
@@ -102,7 +104,8 @@ public:
               cudaStream_t shared_stream,
               int max_ctx_chunk,
               int n_slots,
-              const std::string& tokenizer_json_path);
+              const std::string& tokenizer_json_path,
+              int max_seq_len = 32768);
 
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);

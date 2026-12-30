@@ -345,6 +345,25 @@ __global__ void store_ring_kv_kernel(
     v_cache[(size_t)pos * (size_t)kv_dim + (size_t)d] = v_in[idx];
 }
 
+__global__ void store_ring_kv_devpos_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int T,
+    const int32_t* __restrict__ d_start_pos,
+    int cap,
+    int kv_dim) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kv_dim) return;
+    const int t = idx / kv_dim;
+    const int d = idx % kv_dim;
+    const int sp = *d_start_pos;
+    const int pos = (((sp + t) % cap) + cap) % cap;
+    k_cache[(size_t)pos * (size_t)kv_dim + (size_t)d] = k_in[idx];
+    v_cache[(size_t)pos * (size_t)kv_dim + (size_t)d] = v_in[idx];
+}
+
 __global__ void store_ring_kv_batch_kernel(
     const __nv_bfloat16* __restrict__ k_in,
     const __nv_bfloat16* __restrict__ v_in,
@@ -1748,6 +1767,22 @@ void launch_store_ring_kv(
     const int n = T * kv_dim;
     store_ring_kv_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
         k_in, v_in, k_cache, v_cache, T, start_pos, cap, kv_dim);
+}
+
+void launch_store_ring_kv_devpos(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int T,
+    const int32_t* d_start_pos,
+    int cap,
+    int kv_dim,
+    cudaStream_t stream) {
+    if (T <= 0 || kv_dim <= 0 || cap <= 0 || !d_start_pos) return;
+    const int n = T * kv_dim;
+    store_ring_kv_devpos_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        k_in, v_in, k_cache, v_cache, T, d_start_pos, cap, kv_dim);
 }
 
 void launch_store_ring_kv_batch(

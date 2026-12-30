@@ -354,9 +354,10 @@ tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src
 tests/test_muse_glimmer_c1_stack_verify: tests/test_muse_glimmer_c1_stack_verify.cu src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/kernels.cuh src/models/muse_glimmer/config.hpp src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/dflash2/cuda/kernels.cu src/dflash2/cuda/kernels.cuh src/cuda/kernel_primitives.cuh src/sampling.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_muse_glimmer_c1_stack_verify.cu src/models/muse_glimmer/cuda/kernels.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/dflash2/cuda/kernels.cu -o tests/test_muse_glimmer_c1_stack_verify $(LDFLAGS)
 
-test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_cuda_fitq2_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision tests/test_hy4_flash_batch_cuda tests/test_hy4_flash_fitq2_cuda tests/test_hy4_flash_vision_cuda tests/test_hy4_flash_model_cuda
+test: tests/test_host tests/test_dflash2_cuda tests/test_muse_glimmer_c1_stack_verify tests/test_cuda_gguf_kernels tests/test_cuda_fitq2_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision tests/test_hy4_flash_batch_cuda tests/test_hy4_flash_fitq2_cuda tests/test_hy4_flash_vision_cuda tests/test_hy4_flash_model_cuda
 	./tests/test_host
 	./tests/test_dflash2_cuda
+	./tests/test_muse_glimmer_c1_stack_verify
 	./tests/test_cuda_gguf_kernels
 	./tests/test_cuda_fitq2_kernels
 	./tests/test_nemochonk_cuda

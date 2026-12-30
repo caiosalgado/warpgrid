@@ -58,6 +58,12 @@ MuseGlimmerDf2Nvfp4 MuseGlimmerDFlash2::load_nvfp4(SafetensorsFile& st, const st
 
 void MuseGlimmerDFlash2::nvfp4_linear(
     const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st) {
+    if (M == 1 && use_fast_commit && W.K > 20480 && (W.K & 255) == 0) {
+        launch_mg_nvfp4_bf16_tc_gemm(
+            X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
+            d_tc_splitk_scratch, coal256_pipe_mode);
+        return;
+    }
     if (M <= 1 || (M <= 16 && (W.K & 127) != 0)) {
         launch_mg_nvfp4_gemv(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st);
         return;
@@ -65,7 +71,7 @@ void MuseGlimmerDFlash2::nvfp4_linear(
     if (M <= 16) {
         launch_mg_nvfp4_bf16_tc_gemm(
             X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
-            d_tc_splitk_scratch, use_coal256_pipe);
+            d_tc_splitk_scratch, coal256_pipe_mode);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, st);
@@ -98,7 +104,8 @@ void MuseGlimmerDFlash2::load(
     cudaStream_t shared_stream,
     int max_ctx_chunk,
     int n_slots,
-    const std::string& tokenizer_json_path) {
+    const std::string& tokenizer_json_path,
+    int max_seq_len) {
     target_embed_fp4 = embed_fp4;
     target_embed_sc = embed_sc;
     target_embed_gscale = embed_gscale;
@@ -110,12 +117,14 @@ void MuseGlimmerDFlash2::load(
     stream = shared_stream;
 
     const MuseGlimmerDf2Opts df2_opts = muse_glimmer_df2_opts_from_env();
-    use_coal256_pipe = df2_opts.coal256_pipe;
+    coal256_pipe_mode = df2_opts.coal256_pipe_mode;
     use_df2_tc_attn = df2_opts.tc_attn;
     use_full_vocab = muse_glimmer_df2_use_full_vocab(
         df2_opts.full_vocab, vocab_size, lm_head_fp4 != nullptr, lm_head_sc != nullptr);
     use_splitv_topk16 = df2_opts.splitv_topk16;
     use_select_par = df2_opts.select_par;
+    use_fix_swa = df2_opts.fix_swa;
+    use_fast_commit = df2_opts.fast_commit;
 
     auto pre_cfg = DFlash2Config::load_from_dir(df2_dir, DFlash2Config::muse_glimmer_defaults());
 
@@ -123,7 +132,9 @@ void MuseGlimmerDFlash2::load(
     opts.df2_dir = df2_dir;
     opts.defaults = DFlash2Config::muse_glimmer_defaults();
     opts.target_vocab_size = target_vocab_size;
-    opts.override_kv_cap = pre_cfg.sliding_window + 8192;
+    opts.max_seq_len = std::max(1, max_seq_len);
+    opts.override_kv_cap = muse_glimmer_df2_resolve_override_kv_cap(
+        use_fix_swa, pre_cfg.sliding_window, dflash2_server_swa_window(pre_cfg));
     opts.cublas = shared_cublas;
     opts.stream = shared_stream;
     opts.max_ctx_chunk = max_ctx_chunk;
@@ -133,6 +144,7 @@ void MuseGlimmerDFlash2::load(
     opts.allocate_default_mlp_scratch = false;
     opts.use_tensor_op_cublas = true;
     opts.max_graph_block = 16;
+    opts.use_fast_commit = use_fast_commit;
 
     DFlash2CudaTargetHooks hooks;
     hooks.load_weights = [this](SafetensorsFile& st, const DFlash2Config& c) {
@@ -186,7 +198,7 @@ void MuseGlimmerDFlash2::load(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 1.0f, 0, nullptr,
-                M, lw.q_proj.K, st, use_coal256_pipe);
+                M, lw.q_proj.K, st, coal256_pipe_mode);
             return;
         }
         nvfp4_linear(X, lw.q_proj, Q, M, st);
@@ -202,7 +214,7 @@ void MuseGlimmerDFlash2::load(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 1.0f, 0, nullptr,
-                M, lw.k_proj.K, st, use_coal256_pipe);
+                M, lw.k_proj.K, st, coal256_pipe_mode);
             return;
         }
         nvfp4_linear(X, lw.k_proj, K, M, st);
@@ -218,7 +230,7 @@ void MuseGlimmerDFlash2::load(
                 X,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale,
                 lw.up_proj.fp4, lw.up_proj.sc, lw.up_proj.global_scale,
-                d_mlp_act, B, inter_size, hidden_size, st, use_coal256_pipe);
+                d_mlp_act, B, inter_size, hidden_size, st, coal256_pipe_mode);
         } else {
             nvfp4_linear(X, lw.gate_proj, d_mlp_act, B, st);
             nvfp4_linear(X, lw.up_proj, d_dequant_scratch, B, st);
@@ -250,7 +262,7 @@ void MuseGlimmerDFlash2::load(
     hooks.lm_head_and_topk = [this](const __nv_bfloat16* d_x, int nd, float* d_top_v, int32_t* d_top_i, cudaStream_t st) {
         launch_mg_nvfp4_lm_head_softcap(
             d_x, pruned_lm_head.fp4, pruned_lm_head.sc, pruned_lm_head.global_scale,
-            1.0f, 0.0f, d_logits_f32, nd, draft_vocab_size, hidden_size, st, use_coal256_pipe);
+            1.0f, 0.0f, d_logits_f32, nd, draft_vocab_size, hidden_size, st, coal256_pipe_mode);
         if (engine.cfg.selector_top_k == 16) {
             if (muse_glimmer_df2_use_splitv_topk16(
                     use_splitv_topk16, engine.cfg.selector_top_k, nd, topk_part_max_rows,
@@ -294,7 +306,8 @@ void MuseGlimmerDFlash2::load(
     head_dim = engine.cfg.head_dim;
     inter_size = engine.cfg.intermediate_size;
     block_size = engine.cfg.block_size;
-    window_size = engine.cfg.sliding_window;
+    window_size = muse_glimmer_df2_resolve_window_size(
+        use_fix_swa, engine.cfg.sliding_window, engine.swa_window);
     kv_cap = engine.max_kv_cap;
     group_size = engine.cfg.conv_group_size;
     sel_rank = engine.cfg.selector_rank;
@@ -359,10 +372,11 @@ void MuseGlimmerDFlash2::load(
     loaded = true;
     fprintf(stderr,
             "[warpgrid] MuseGlimmer DFlash2 CUDA loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1, "
-            "coal256_pipe=%d, tc_attn=%d, full_vocab=%d, splitv_topk16=%d, select_par=%d)\n",
+            "coal256_pipe=%d, tc_attn=%d, full_vocab=%d, splitv_topk16=%d, select_par=%d, fix_swa=%d, fast_commit=%d)\n",
             num_layers, block_size, mask_id, draft_vocab_size,
-            use_coal256_pipe ? 1 : 0, use_df2_tc_attn ? 1 : 0,
-            use_full_vocab ? 1 : 0, use_splitv_topk16 ? 1 : 0, use_select_par ? 1 : 0);
+            coal256_pipe_mode, use_df2_tc_attn ? 1 : 0,
+            use_full_vocab ? 1 : 0, use_splitv_topk16 ? 1 : 0, use_select_par ? 1 : 0,
+            use_fix_swa ? 1 : 0, use_fast_commit ? 1 : 0);
 }
 
 void MuseGlimmerDFlash2::reset_slot(int slot_id) {

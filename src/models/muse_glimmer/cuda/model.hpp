@@ -169,10 +169,10 @@ public:
     bool kv_int2 = false;
     int common_prefix_pages = 0;
     bool use_cascade_prefix = true;
-    bool use_coal256_pipe = false;
+    int coal256_pipe_mode = 0;
     int verify_splitk_tc_splits = 0;
-    int verify_lt_mode = 0; // 0=OFF, 1=ALL (Attn+FFN), 2=FFN-only (Attn+lm_head W4A16)
     bool use_verify_argmax_par = false;
+    bool use_df2_fast_commit = false;
     int verify_argmax_max_rows = 0;
     MuseGlimmerT1ExactConfig t1_exact{};
     int sm_count_ = 188;
@@ -281,6 +281,7 @@ public:
     int32_t* h_slots_pinned = nullptr;
     int32_t* h_positions_pinned = nullptr;
     int32_t* h_out_ids_pinned = nullptr;
+    int32_t* h_verify_out_pinned = nullptr;
     MgSampleRowParams* h_sample_params_pinned = nullptr;
     int32_t* h_dry_toks_pinned = nullptr;
     float* h_dry_vals_pinned = nullptr;
@@ -576,7 +577,7 @@ private:
         int B, std::vector<float>& h_logits_flat);
     const Fp4LtPlan& ensure_fp4_lt_plan(int M_pad, int N, int K, const uint8_t* a_scale_ptr);
     void prewarm_decode_lt_plans(int B);
-    void prewarm_verify_lt_plans(int L);
+    void prewarm_verify_lm_head_lt_plan(int L);
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);

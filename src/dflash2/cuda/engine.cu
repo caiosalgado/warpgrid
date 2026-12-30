@@ -75,16 +75,38 @@ DFlash2CudaEngine::~DFlash2CudaEngine() {
         }
     }
     draft_tree_graphs.clear();
+    for (auto& arr : commit_graphs) {
+        for (auto& g : arr) {
+            if (g) {
+                (void)cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+    }
+    commit_graphs.clear();
+    commit_graph_aux_taps.clear();
+    commit_graph_aux_stride.clear();
     for (void* p : allocs) {
         if (p) (void)cudaFree(p);
     }
     allocs.clear();
+    for (void* p : pinned_allocs) {
+        if (p) (void)cudaFreeHost(p);
+    }
+    pinned_allocs.clear();
 }
 
 void* DFlash2CudaEngine::gpu_alloc(size_t bytes) {
     void* p = nullptr;
     DF2_CHECK_CUDA(cudaMalloc(&p, std::max<size_t>(bytes, 16u)));
     allocs.push_back(p);
+    return p;
+}
+
+void* DFlash2CudaEngine::host_pinned_alloc(size_t bytes) {
+    void* p = nullptr;
+    DF2_CHECK_CUDA(cudaHostAlloc(&p, std::max<size_t>(bytes, 16u), cudaHostAllocDefault));
+    pinned_allocs.push_back(p);
     return p;
 }
 
@@ -172,6 +194,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     max_slots = std::max(1, opts.n_slots);
     max_graph_block = std::clamp(opts.max_graph_block, 2, 16);
     use_tensor_op_cublas = opts.use_tensor_op_cublas;
+    use_fast_commit = opts.use_fast_commit;
 
     cfg = DFlash2Config::load_from_dir(opts.df2_dir, opts.defaults);
     if (opts.expected_hidden_size > 0 && cfg.hidden_size != opts.expected_hidden_size) {
@@ -341,6 +364,22 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     if (const char* ev = std::getenv("WARPGRID_DISABLE_CUDA_GRAPH"); ev && std::atoi(ev) != 0) {
         use_cuda_graph = false;
     }
+    if (use_fast_commit) {
+        d_commit_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (size_t)max_slots));
+        h_commit_pos_pin = reinterpret_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t) * (size_t)max_slots * 8u));
+        commit_pos_ring_seq.assign((size_t)max_slots, 0u);
+        h_anchor_tok_pin = reinterpret_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t) * (size_t)max_slots));
+        h_anchor_pos_pin = reinterpret_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t) * (size_t)max_slots));
+        h_sel_params_pin = reinterpret_cast<DFlash2SelectParams*>(host_pinned_alloc(sizeof(DFlash2SelectParams) * (size_t)max_slots));
+        h_draft_tok_pin = reinterpret_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t) * (size_t)max_slots * (size_t)blk));
+        h_q_out_pin = reinterpret_cast<DraftTokenDist*>(host_pinned_alloc(sizeof(DraftTokenDist) * (size_t)max_slots * (size_t)blk));
+        commit_graphs.assign((size_t)max_slots, {});
+        commit_graph_aux_taps.assign((size_t)max_slots, {});
+        commit_graph_aux_stride.assign((size_t)max_slots, {});
+        use_commit_graph = use_cuda_graph;
+    } else {
+        use_commit_graph = false;
+    }
     swa_window = dflash2_server_swa_window(cfg);
     DF2_CHECK_CUDA(cudaStreamSynchronize(stream));
     loaded = true;
@@ -364,6 +403,62 @@ void DFlash2CudaEngine::store_context_kv(
     const int D = cfg.hidden_size;
     const int kv_dim = tp_plan.kv_dim_local;
     const int chunk_cap = std::max(1, max_ctx_cap);
+    if (use_fast_commit && use_commit_graph && use_cuda_graph &&
+        d_commit_pos && h_commit_pos_pin && T >= 1 && T <= 16 && T <= chunk_cap &&
+        slot_id < (int)commit_graphs.size()) {
+        cudaGraphExec_t& cg = commit_graphs[(size_t)slot_id][(size_t)T];
+        const __nv_bfloat16*& cg_taps = commit_graph_aux_taps[(size_t)slot_id][(size_t)T];
+        int& cg_stride = commit_graph_aux_stride[(size_t)slot_id][(size_t)T];
+        int32_t* d_cpos = d_commit_pos + slot_id;
+        auto launch_with_devpos = [&]() {
+            int32_t* hp = h_commit_pos_pin + (size_t)slot_id * 8u +
+                          (size_t)(commit_pos_ring_seq[(size_t)slot_id]++ & 7u);
+            *hp = start_pos;
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_cpos, hp, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            DF2_CHECK_CUDA(cudaGraphLaunch(cg, stream));
+        };
+        if (cg && cg_taps == aux_taps && cg_stride == aux_stride) {
+            launch_with_devpos();
+            return;
+        }
+        if (!cg) {
+            auto run_commit_gpu = [&]() {
+                dflash2_cuda::launch_concat_taps(aux_taps, aux_stride, d_ctx_cat, T, D, n_taps, stream);
+                if (hooks.fc_proj) {
+                    hooks.fc_proj(d_ctx_cat, d_ctx_fc, T, stream);
+                } else {
+                    bf16_linear(d_ctx_cat, df2_fc, d_ctx_fc, T, D, n_taps * D);
+                }
+                dflash2_cuda::launch_rmsnorm(d_ctx_fc, df2_hidden_norm, d_ctx_norm, T, D, cfg.rms_norm_eps, stream);
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const auto& lw = layers[(size_t)l];
+                    const int cap = layer_kv_cap[(size_t)l];
+                    const int use_rope = cfg.layer_uses_rope(l) ? 1 : 0;
+                    if (hooks.kv_proj) {
+                        hooks.kv_proj(l, d_ctx_norm, d_ctx_k, d_ctx_v, T, stream);
+                    } else {
+                        bf16_linear(d_ctx_norm, lw.k_proj, d_ctx_k, T, kv_dim, D);
+                        bf16_linear(d_ctx_norm, lw.v_proj, d_ctx_v, T, kv_dim, D);
+                    }
+                    dflash2_cuda::launch_head_norm_rope(
+                        d_ctx_k, lw.k_norm, T, tp_plan.n_kv_heads_local, cfg.head_dim, 0, d_cpos,
+                        cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                    __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
+                    __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
+                    dflash2_cuda::launch_store_ring_kv_devpos(
+                        d_ctx_k, d_ctx_v, kc, vc, T, d_cpos, cap, kv_dim, stream);
+                }
+            };
+            if (df2_capture_graph_or_eager(stream, &cg, run_commit_gpu)) {
+                cg_taps = aux_taps;
+                cg_stride = aux_stride;
+                launch_with_devpos();
+                return;
+            }
+            use_commit_graph = false;
+            fprintf(stderr, "[dflash2] commit CUDA graph capture failed; continuing eagerly\n");
+        }
+    }
     for (int off = 0; off < T; off += chunk_cap) {
         const int cur_T = std::min(T - off, chunk_cap);
         const __nv_bfloat16* cur_taps = aux_taps + (size_t)off * (size_t)D;
@@ -638,6 +733,10 @@ void DFlash2CudaEngine::draft_tokens_batch(
     const int nd = B - 1;
     if (nd <= 0) return;
 
+    const bool use_pinned_io = use_fast_commit && B_seq <= max_slots &&
+        h_anchor_tok_pin && h_anchor_pos_pin && h_sel_params_pin && h_draft_tok_pin &&
+        (!h_out_q_flat || h_q_out_pin);
+
     for (int bi = 0; bi < B_seq; ++bi) {
         const int slot_id = h_slots[bi];
         if (slot_id < 0 || slot_id >= max_slots) continue;
@@ -662,9 +761,18 @@ void DFlash2CudaEngine::draft_tokens_batch(
         DFlash2SelectParams* d_sp = d_sel_params + slot_id;
         DraftTokenDist* d_qo = d_q_out + (size_t)slot_id * (size_t)cfg.block_size;
 
-        DF2_CHECK_CUDA(cudaMemcpyAsync(d_at, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        DF2_CHECK_CUDA(cudaMemcpyAsync(d_ap, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        DF2_CHECK_CUDA(cudaMemcpyAsync(d_sp, &sp, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
+        if (use_pinned_io) {
+            h_anchor_tok_pin[bi] = anchor_tok;
+            h_anchor_pos_pin[bi] = anchor_pos;
+            h_sel_params_pin[bi] = sp;
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_at, h_anchor_tok_pin + bi, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_ap, h_anchor_pos_pin + bi, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_sp, h_sel_params_pin + bi, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
+        } else {
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_at, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_ap, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            DF2_CHECK_CUDA(cudaMemcpyAsync(d_sp, &sp, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
+        }
         if (hooks.prepare_anchor) {
             hooks.prepare_anchor(anchor_tok, slot_id, stream);
         }
@@ -700,14 +808,41 @@ void DFlash2CudaEngine::draft_tokens_batch(
             run_draft_gpu();
         }
 
-        DF2_CHECK_CUDA(cudaMemcpyAsync(
-            h_out_drafts_flat + (size_t)bi * (size_t)num_draft, d_dt, sizeof(int32_t) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
-        if (h_out_q_flat) {
+        if (use_pinned_io) {
             DF2_CHECK_CUDA(cudaMemcpyAsync(
-                h_out_q_flat + (size_t)bi * (size_t)num_draft, d_qo, sizeof(DraftTokenDist) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
+                h_draft_tok_pin + (size_t)bi * (size_t)cfg.block_size, d_dt,
+                sizeof(int32_t) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
+            if (h_out_q_flat) {
+                DF2_CHECK_CUDA(cudaMemcpyAsync(
+                    h_q_out_pin + (size_t)bi * (size_t)cfg.block_size, d_qo,
+                    sizeof(DraftTokenDist) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
+            }
+        } else {
+            DF2_CHECK_CUDA(cudaMemcpyAsync(
+                h_out_drafts_flat + (size_t)bi * (size_t)num_draft, d_dt, sizeof(int32_t) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
+            if (h_out_q_flat) {
+                DF2_CHECK_CUDA(cudaMemcpyAsync(
+                    h_out_q_flat + (size_t)bi * (size_t)num_draft, d_qo, sizeof(DraftTokenDist) * (size_t)nd, cudaMemcpyDeviceToHost, stream));
+            }
         }
     }
     DF2_CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (use_pinned_io) {
+        for (int bi = 0; bi < B_seq; ++bi) {
+            const int slot_id = h_slots[bi];
+            if (slot_id < 0 || slot_id >= max_slots) continue;
+            std::memcpy(
+                h_out_drafts_flat + (size_t)bi * (size_t)num_draft,
+                h_draft_tok_pin + (size_t)bi * (size_t)cfg.block_size,
+                sizeof(int32_t) * (size_t)nd);
+            if (h_out_q_flat) {
+                std::memcpy(
+                    h_out_q_flat + (size_t)bi * (size_t)num_draft,
+                    h_q_out_pin + (size_t)bi * (size_t)cfg.block_size,
+                    sizeof(DraftTokenDist) * (size_t)nd);
+            }
+        }
+    }
 }
 
 int DFlash2CudaEngine::draft_tree(

@@ -104,6 +104,17 @@ void launch_store_ring_kv(
     int kv_dim,
     cudaStream_t stream);
 
+void launch_store_ring_kv_devpos(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int T,
+    const int32_t* d_start_pos,
+    int cap,
+    int kv_dim,
+    cudaStream_t stream);
+
 void launch_store_ring_kv_batch(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,

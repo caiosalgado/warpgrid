@@ -189,6 +189,18 @@ __device__ __forceinline__ __half2 mg_e4m3_to_h2(uint8_t code) {
 #endif
 }
 
+__device__ __forceinline__ void mg_e4m3x2_to_h2_pair(uint16_t s2, __half2& lo_out, __half2& hi_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)s2, __NV_E4M3);
+    const __half2 pair = *reinterpret_cast<const __half2*>(&hr);
+    lo_out = __low2half2(pair);
+    hi_out = __high2half2(pair);
+#else
+    lo_out = mg_e4m3_to_h2((uint8_t)(s2 & 0xFFu));
+    hi_out = mg_e4m3_to_h2((uint8_t)(s2 >> 8));
+#endif
+}
+
 __device__ __forceinline__ __half2 mg_bf16x2_u32_to_h2(uint32_t pair, float scale) {
     const float2 f = mg_bf16x2_u32_to_f32x2(pair);
     return __floats2half2_rn(f.x * scale, f.y * scale);
@@ -3496,7 +3508,7 @@ __global__ void mg_nvfp4_qkvg_tc_coal256_pipe_kernel(
     }
 }
 
-template <int BN_WARPS>
+template <int BN_WARPS, bool SINGLE_BUF_A = false>
 __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ wg_fp4, const uint8_t* __restrict__ wg_sc, float gsg,
@@ -3508,10 +3520,11 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel(
     constexpr int BM = 16;
     constexpr int BK = 256;
     constexpr int BN = BN_WARPS * 8;
+    constexpr int A_STAGES = SINGLE_BUF_A ? 1 : 2;
     constexpr float kXScale = 0.0625f;
     constexpr float kInvXScale = 16.0f;
 
-    __shared__ __align__(16) __half sh_A[2][BM][BK + 8];
+    __shared__ __align__(16) __half sh_A[A_STAGES][BM][BK + 8];
     __shared__ __align__(16) uint4 sh_Wg[BN_WARPS][8][8];
     __shared__ __align__(16) uint4 sh_Wu[BN_WARPS][8][8];
     __shared__ __align__(16) uint4 sh_Sg[BN_WARPS][8];
@@ -3586,8 +3599,8 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel(
     __syncthreads();
 
     for (int step = 0; step < n_steps; ++step) {
-        const int cur = step & 1;
-        const int nxt = cur ^ 1;
+        const int cur = SINGLE_BUF_A ? 0 : (step & 1);
+        const int nxt = SINGLE_BUF_A ? 0 : (cur ^ 1);
         const uint4 wqg0 = sh_Wg[wid][group][tid_g];
         const uint4 wqg1 = sh_Wg[wid][group][tid_g + 4];
         const uint4 wqu0 = sh_Wu[wid][group][tid_g];
@@ -3608,37 +3621,79 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel(
             const uint32_t sg_hi = (half == 0) ? sqg.y : sqg.w;
             const uint32_t su_lo = (half == 0) ? squ.x : squ.z;
             const uint32_t su_hi = (half == 0) ? squ.y : squ.w;
-            #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const int sc_shift = (ks & 3) * 8;
+            if constexpr (SINGLE_BUF_A) {
+                #pragma unroll
+                for (int ks2 = 0; ks2 < 4; ++ks2) {
+                    const uint32_t sg_w = (ks2 < 2) ? sg_lo : sg_hi;
+                    const uint32_t su_w = (ks2 < 2) ? su_lo : su_hi;
+                    __half2 sg_pair_lo, sg_pair_hi, su_pair_lo, su_pair_hi;
+                    mg_e4m3x2_to_h2_pair((uint16_t)(sg_w >> ((ks2 & 1) * 16)), sg_pair_lo, sg_pair_hi);
+                    mg_e4m3x2_to_h2_pair((uint16_t)(su_w >> ((ks2 & 1) * 16)), su_pair_lo, su_pair_hi);
+                    const int src_lane = quad_base | ks2;
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ks = (ks2 << 1) | sub;
+                        const int ko = half * 128 + ks * 16;
+                        uint32_t a[4];
+                        mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
 
-                const uint32_t wg_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.z : wqg.x, src_lane);
-                const uint32_t wg_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.w : wqg.y, src_lane);
-                const __half2 sg2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? sg_lo : sg_hi) >> sc_shift));
-                const __half2 hg0 = __hmul2(mg_e2m1x2_to_h2((wg_lo >> shift) & 0xFFu), sg2);
-                const __half2 hg1 = __hmul2(mg_e2m1x2_to_h2((wg_hi >> shift) & 0xFFu), sg2);
-                uint32_t bg[2];
-                __builtin_memcpy(&bg[0], &hg0, 4);
-                __builtin_memcpy(&bg[1], &hg1, 4);
-                mg_mma_m16n8k16_f16(acc_g, a, bg, acc_g);
+                        const uint32_t wg_lo = __shfl_sync(0xFFFFFFFFu, sub ? wqg.z : wqg.x, src_lane);
+                        const uint32_t wg_hi = __shfl_sync(0xFFFFFFFFu, sub ? wqg.w : wqg.y, src_lane);
+                        const __half2 sg2 = sub ? sg_pair_hi : sg_pair_lo;
+                        const __half2 hg0 = __hmul2(mg_e2m1x2_to_h2((wg_lo >> shift) & 0xFFu), sg2);
+                        const __half2 hg1 = __hmul2(mg_e2m1x2_to_h2((wg_hi >> shift) & 0xFFu), sg2);
+                        uint32_t bg[2];
+                        __builtin_memcpy(&bg[0], &hg0, 4);
+                        __builtin_memcpy(&bg[1], &hg1, 4);
+                        mg_mma_m16n8k16_f16(acc_g, a, bg, acc_g);
 
-                const uint32_t wu_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.z : wqu.x, src_lane);
-                const uint32_t wu_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.w : wqu.y, src_lane);
-                const __half2 su2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? su_lo : su_hi) >> sc_shift));
-                const __half2 hu0 = __hmul2(mg_e2m1x2_to_h2((wu_lo >> shift) & 0xFFu), su2);
-                const __half2 hu1 = __hmul2(mg_e2m1x2_to_h2((wu_hi >> shift) & 0xFFu), su2);
-                uint32_t bu[2];
-                __builtin_memcpy(&bu[0], &hu0, 4);
-                __builtin_memcpy(&bu[1], &hu1, 4);
-                mg_mma_m16n8k16_f16(acc_u, a, bu, acc_u);
+                        const uint32_t wu_lo = __shfl_sync(0xFFFFFFFFu, sub ? wqu.z : wqu.x, src_lane);
+                        const uint32_t wu_hi = __shfl_sync(0xFFFFFFFFu, sub ? wqu.w : wqu.y, src_lane);
+                        const __half2 su2 = sub ? su_pair_hi : su_pair_lo;
+                        const __half2 hu0 = __hmul2(mg_e2m1x2_to_h2((wu_lo >> shift) & 0xFFu), su2);
+                        const __half2 hu1 = __hmul2(mg_e2m1x2_to_h2((wu_hi >> shift) & 0xFFu), su2);
+                        uint32_t bu[2];
+                        __builtin_memcpy(&bu[0], &hu0, 4);
+                        __builtin_memcpy(&bu[1], &hu1, 4);
+                        mg_mma_m16n8k16_f16(acc_u, a, bu, acc_u);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
+                    const int src_lane = quad_base | (ks >> 1);
+                    const int sc_shift = (ks & 3) * 8;
+
+                    const uint32_t wg_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.z : wqg.x, src_lane);
+                    const uint32_t wg_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.w : wqg.y, src_lane);
+                    const __half2 sg2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? sg_lo : sg_hi) >> sc_shift));
+                    const __half2 hg0 = __hmul2(mg_e2m1x2_to_h2((wg_lo >> shift) & 0xFFu), sg2);
+                    const __half2 hg1 = __hmul2(mg_e2m1x2_to_h2((wg_hi >> shift) & 0xFFu), sg2);
+                    uint32_t bg[2];
+                    __builtin_memcpy(&bg[0], &hg0, 4);
+                    __builtin_memcpy(&bg[1], &hg1, 4);
+                    mg_mma_m16n8k16_f16(acc_g, a, bg, acc_g);
+
+                    const uint32_t wu_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.z : wqu.x, src_lane);
+                    const uint32_t wu_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.w : wqu.y, src_lane);
+                    const __half2 su2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? su_lo : su_hi) >> sc_shift));
+                    const __half2 hu0 = __hmul2(mg_e2m1x2_to_h2((wu_lo >> shift) & 0xFFu), su2);
+                    const __half2 hu1 = __hmul2(mg_e2m1x2_to_h2((wu_hi >> shift) & 0xFFu), su2);
+                    uint32_t bu[2];
+                    __builtin_memcpy(&bu[0], &hu0, 4);
+                    __builtin_memcpy(&bu[1], &hu1, 4);
+                    mg_mma_m16n8k16_f16(acc_u, a, bu, acc_u);
+                }
             }
         }
 
         if (has_next) {
+            if constexpr (SINGLE_BUF_A) {
+                __syncthreads();
+            }
             load_a_tile(nxt, (step + 1) * BK);
             mg_cp_async_wait_0();
             __syncthreads();
@@ -4566,7 +4621,7 @@ void launch_mg_nvfp4_gemv_qkvg(
     int M,
     int K,
     cudaStream_t stream,
-    bool use_pipe,
+    int pipe_mode,
     int t1_gemv_fast,
     int sm_count) {
     const int total_N = Nq + Nk + Nv + Ng;
@@ -4606,6 +4661,22 @@ void launch_mg_nvfp4_gemv_qkvg(
         return;
     }
     if (M >= 2 && M <= 16 && (K & 255) == 0) {
+        if (pipe_mode >= 2) {
+            constexpr int BN_WARPS = 2;
+            constexpr int BN = BN_WARPS * 8;
+            const int bq = (Nq + BN - 1) / BN;
+            const int bk = (Nk + BN - 1) / BN;
+            const int bv = (Nv + BN - 1) / BN;
+            const int bg = (Ng + BN - 1) / BN;
+            dim3 grid(bq + bk + bv + bg);
+            mg_nvfp4_qkvg_tc_coal256_pipe_kernel<BN_WARPS><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+                x, wq_fp4, wq_sc, gsq, Nq, yq,
+                wk_fp4, wk_sc, gsk, Nk, yk,
+                wv_fp4, wv_sc, gsv, Nv, yv,
+                wg_fp4, wg_sc, gsg, Ng, yg,
+                bq, bk, bv, M, K);
+            return;
+        }
         constexpr int BN_WARPS = 6;
         constexpr int BN = BN_WARPS * 8;
         const int bq = (Nq + BN - 1) / BN;
@@ -4613,7 +4684,7 @@ void launch_mg_nvfp4_gemv_qkvg(
         const int bv = (Nv + BN - 1) / BN;
         const int bg = (Ng + BN - 1) / BN;
         dim3 grid(bq + bk + bv + bg);
-        if (use_pipe) {
+        if (pipe_mode > 0) {
             mg_nvfp4_qkvg_tc_coal256_pipe_kernel<BN_WARPS><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
                 x, wq_fp4, wq_sc, gsq, Nq, yq,
                 wk_fp4, wk_sc, gsk, Nk, yk,
@@ -4673,7 +4744,7 @@ void launch_mg_nvfp4_gemv_qkvg(
                 wk_fp4, wk_sc, gsk, Nk, yk + (size_t)m * (size_t)Nk,
                 wv_fp4, wv_sc, gsv, Nv, yv + (size_t)m * (size_t)Nv,
                 wg_fp4, wg_sc, gsg, Ng, yg + (size_t)m * (size_t)Ng,
-                cur, K, stream, use_pipe, t1_gemv_fast, sm_count);
+                cur, K, stream, pipe_mode, t1_gemv_fast, sm_count);
         }
     }
 }
@@ -4687,7 +4758,7 @@ void launch_mg_nvfp4_gate_up_swiglu(
     int inter,
     int K,
     cudaStream_t stream,
-    bool use_pipe,
+    int pipe_mode,
     int t1_gemv_fast,
     int sm_count) {
     if (M <= 0 || inter <= 0 || K <= 0) return;
@@ -4712,11 +4783,22 @@ void launch_mg_nvfp4_gate_up_swiglu(
         return;
     }
     if (M >= 2 && M <= 16 && (K & 255) == 0) {
+        if (pipe_mode == 2) {
+            constexpr int BN_WARPS = 2;
+            constexpr int BN = BN_WARPS * 8;
+            dim3 grid((inter + BN - 1) / BN);
+            mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel<BN_WARPS, true><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+                x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, M, inter, K);
+            return;
+        }
         constexpr int BN_WARPS = 4;
         constexpr int BN = BN_WARPS * 8;
         dim3 grid((inter + BN - 1) / BN);
-        if (use_pipe) {
-            mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel<BN_WARPS><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+        if (pipe_mode >= 3) {
+            mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel<BN_WARPS, true><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+                x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, M, inter, K);
+        } else if (pipe_mode > 0) {
+            mg_nvfp4_gate_up_swiglu_tc_coal256_pipe_kernel<BN_WARPS, false><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
                 x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, M, inter, K);
         } else {
             mg_nvfp4_gate_up_swiglu_tc_coal256_kernel<BN_WARPS><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
@@ -4747,7 +4829,7 @@ void launch_mg_nvfp4_gate_up_swiglu(
             const int cur = (m + 16 <= M) ? 16 : (M - m);
             launch_mg_nvfp4_gate_up_swiglu(
                 x + (size_t)m * (size_t)K, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu,
-                out + (size_t)m * (size_t)inter, cur, inter, K, stream, use_pipe, t1_gemv_fast, sm_count);
+                out + (size_t)m * (size_t)inter, cur, inter, K, stream, pipe_mode, t1_gemv_fast, sm_count);
         }
     }
 }
@@ -6139,7 +6221,7 @@ void launch_mg_nvfp4_lm_head_softcap(
     int V,
     int K,
     cudaStream_t stream,
-    bool use_pipe,
+    int pipe_mode,
     int t1_gemv_fast,
     int sm_count) {
     if (M <= 0 || V <= 0 || K <= 0) return;
@@ -6168,7 +6250,7 @@ void launch_mg_nvfp4_lm_head_softcap(
         constexpr int BN_WARPS = 6;
         constexpr int BN = BN_WARPS * 8;
         dim3 grid((V + BN - 1) / BN, (M + BM - 1) / BM);
-        if (use_pipe) {
+        if (pipe_mode > 0) {
             mg_nvfp4_lm_head_softcap_tc_coal256_pipe_kernel<BN_WARPS><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
                 x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, M, V, K);
         } else {
@@ -6199,7 +6281,7 @@ void launch_mg_nvfp4_lm_head_softcap(
             const int cur = (m + 8 <= M) ? 8 : (M - m);
             launch_mg_nvfp4_lm_head_softcap(
                 x + (size_t)m * (size_t)K, w_fp4, w_sc, global_scale, output_multiplier, softcap,
-                logits_out + (size_t)m * (size_t)V, cur, V, K, stream, use_pipe, t1_gemv_fast, sm_count);
+                logits_out + (size_t)m * (size_t)V, cur, V, K, stream, pipe_mode, t1_gemv_fast, sm_count);
         }
     }
 }
@@ -6232,7 +6314,7 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int K,
     cudaStream_t stream,
     float* splitk_buf,
-    bool use_pipe) {
+    int pipe_mode) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if ((K & 127) != 0) {
         launch_mg_nvfp4_gemv(x, w_fp4, w_sc, global_scale, y, M, N, K, stream);
@@ -6240,17 +6322,25 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     }
     if (M <= 16) {
         if ((K & 255) == 0) {
-            constexpr int BN_WARPS = 6;
-            constexpr int BN = BN_WARPS * 8;
             if (splitk_buf && N <= 8192 && K >= 4096) {
                 constexpr int SK = 2;
-                dim3 grid((N + BN - 1) / BN, SK);
-                if (use_pipe) {
+                if (pipe_mode >= 2) {
+                    constexpr int BN_WARPS = 3;
+                    constexpr int BN = BN_WARPS * 8;
+                    dim3 grid((N + BN - 1) / BN, SK);
                     mg_nvfp4_bf16_tc_gemm_coal256_pipe_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
                         x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
                 } else {
-                    mg_nvfp4_bf16_tc_gemm_coal256_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
-                        x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
+                    constexpr int BN_WARPS = 6;
+                    constexpr int BN = BN_WARPS * 8;
+                    dim3 grid((N + BN - 1) / BN, SK);
+                    if (pipe_mode > 0) {
+                        mg_nvfp4_bf16_tc_gemm_coal256_pipe_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+                            x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
+                    } else {
+                        mg_nvfp4_bf16_tc_gemm_coal256_kernel<BN_WARPS, SK><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
+                            x, w_fp4, w_sc, global_scale, y, splitk_buf, M, N, K);
+                    }
                 }
                 const int mn = M * N;
                 const int pairs = (mn + 1) >> 1;
@@ -6258,8 +6348,10 @@ void launch_mg_nvfp4_bf16_tc_gemm(
                     splitk_buf, y, global_scale * 16.0f, mn);
                 return;
             }
+            constexpr int BN_WARPS = 6;
+            constexpr int BN = BN_WARPS * 8;
             dim3 grid((N + BN - 1) / BN, 1);
-            if (use_pipe) {
+            if (pipe_mode > 0) {
                 mg_nvfp4_bf16_tc_gemm_coal256_pipe_kernel<BN_WARPS, 1><<<grid, dim3(BN_WARPS * 32), 0, stream>>>(
                     x, w_fp4, w_sc, global_scale, y, nullptr, M, N, K);
             } else {
