@@ -47677,6 +47677,81 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, rows, 1, 128));
         EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, short_rows, 2, 255));
     });
+    run_test("muse_glimmer_nvfp4_ffn_pack_and_prefill_sampled_policy", []() {
+        using Mode = ink::MgBatchPrefillMode;
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode(nullptr)), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("0")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("bogus")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("1")), static_cast<int>(Mode::Exact));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("exact")), static_cast<int>(Mode::Exact));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("nvfp4")), static_cast<int>(Mode::PackedNvfp4));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("nvfp4_ffn")), static_cast<int>(Mode::Nvfp4Ffn));
+
+        // Slice cap relaxed ONLY for Nvfp4Ffn; Exact and PackedNvfp4 retain 16-row guard >= 256
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(300, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(17, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(0, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(300, Mode::Exact));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(300, Mode::PackedNvfp4));
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(272, Mode::PackedNvfp4));
+
+        // Hybrid FFN-only pack accepts short (<128) and long (>=256, non-mult-of-16) partitions
+        constexpr int starts[]{0, 37, 337};
+        constexpr int lens[]{37, 300, 189};
+        EXPECT_TRUE(ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(false, true, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, false, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 1, 37));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 3, 525));
+        constexpr int bad_offs[]{0, 38, 337};
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, bad_offs, lens, 3, 526));
+
+        // GPU batch prefill radix sampling dispatch policy (opt-in default-OFF)
+        EXPECT_TRUE(ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 1, false));
+        EXPECT_TRUE(ink::mg_can_gpu_batch_prefill_sample(true, 2, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(false, 16, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 1, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 17, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 2, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 1, true));
+
+        // Server compat fallback & active path for try_forward_batch_prefill_sampled_compat
+        struct NoSampledModel {};
+        NoSampledModel ns;
+        const int32_t toks[4] = {1, 2, 3, 4};
+        const int offs[2] = {0, 2}, lens2[2] = {2, 2}, slots[2] = {0, 1}, starts2[2] = {0, 0};
+        const float temps[2] = {1.0f, 1.0f}, top_ps[2] = {0.95f, 0.95f}, min_ps[2] = {0.0f, 0.0f};
+        const int top_ks[2] = {64, 64};
+        std::mt19937 g0(11), g1(22);
+        std::mt19937* rngs[2] = {&g0, &g1};
+        int32_t out_toks[2] = {-1, -1};
+        EXPECT_TRUE(!ink::try_forward_batch_prefill_sampled_compat(
+            ns, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+
+        struct MockSampledModel {
+            bool enabled = false;
+            int calls = 0;
+            bool forward_batch_prefill_sampled(
+                const int32_t*, const int*, const int*, const int*, const int*, int K, int,
+                const float*, const float*, std::mt19937* const*, int32_t* out,
+                const int*, const float*) {
+                ++calls;
+                if (!enabled) return false;
+                for (int i = 0; i < K; ++i) out[i] = 100 + i;
+                return true;
+            }
+        };
+        MockSampledModel ms;
+        EXPECT_TRUE(!ink::try_forward_batch_prefill_sampled_compat(
+            ms, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+        ms.enabled = true;
+        EXPECT_TRUE(ink::try_forward_batch_prefill_sampled_compat(
+            ms, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+        EXPECT_EQ(ms.calls, 2);
+        EXPECT_EQ(out_toks[0], 100);
+        EXPECT_EQ(out_toks[1], 101);
+    });
     run_test("muse_glimmer_bf16_pack_partition", []() {
         using ink::mg_can_pack_bf16;
         constexpr int contiguous[]{0, 128};
@@ -48699,8 +48774,18 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("-1"));
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("1x"));
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("true"));
-        EXPECT_TRUE(ink::muse_glimmer_parse_batch_decode_fast("1"));
-        EXPECT_TRUE(ink::muse_glimmer_parse_batch_decode_fast(" 2 "));
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast("5"), 2);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(0), 4);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(1), 4);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(2), 2);
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(0, false));
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(0, true));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(1, false));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(1, true));
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(2, false));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(2, true));
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast(nullptr));
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast(""));
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("0"));

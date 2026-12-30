@@ -169,6 +169,24 @@ inline void forward_batch_prefill_logits_compat(
     }
 }
 
+template <typename M>
+inline bool try_forward_batch_prefill_sampled_compat(
+    M& model, const int32_t* toks, const int* offs, const int* lens,
+    const int* slots, const int* starts, int K, int T_total,
+    const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    int32_t* out_toks, const int* top_ks, const float* min_ps) {
+    if constexpr (requires(M& m) {
+        { m.forward_batch_prefill_sampled(
+              toks, offs, lens, slots, starts, K, T_total,
+              temps, top_ps, rngs, out_toks, top_ks, min_ps) } -> std::convertible_to<bool>;
+    }) {
+        return model.forward_batch_prefill_sampled(
+            toks, offs, lens, slots, starts, K, T_total,
+            temps, top_ps, rngs, out_toks, top_ks, min_ps);
+    }
+    return false;
+}
+
 template <typename M, typename ImagesT>
 inline void try_prepare_slot_mrope(M& model, int slot_id, const ImagesT& images,
                                    const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
@@ -1558,21 +1576,60 @@ class OpenAIServer : public HttpServerBase {
                             model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
                             bp_slots.data(), bp_starts.data(), K, T_total, bp_out.data());
                     } else {
-                        std::vector<float> bp_logits;
-                        forward_batch_prefill_logits_compat(
-                            model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
-                            bp_slots.data(), bp_starts.data(), K, T_total, bp_logits);
-                        const int V_stride = (int)(bp_logits.size() / (size_t)K);
-                        const int V_sample = std::min(V_stride, model_.cfg.unpadded_vocab_size);
-                        for (int ci = 0; ci < K; ++ci) {
-                            auto& r = active[cands[ci].active_idx];
-                            float* row = bp_logits.data() + (size_t)ci * (size_t)V_stride;
-                            if (r->temperature > 0.0f) {
-                                bp_out[ci] = sample_token(
-                                    row, V_sample, r->temperature, r->top_p, r->rng,
-                                    model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
-                            } else {
-                                bp_out[ci] = argmax_token(row, V_sample);
+                        bool can_gpu_sample_prefill =
+                            (model_.cfg.final_logit_softcapping == 0.0f);
+                        if constexpr (requires { model_.cfg.vocab_size; }) {
+                            can_gpu_sample_prefill =
+                                can_gpu_sample_prefill &&
+                                (model_.cfg.unpadded_vocab_size == model_.cfg.vocab_size);
+                        }
+                        if (can_gpu_sample_prefill) {
+                            for (int ci = 0; ci < K; ++ci) {
+                                auto& r = active[cands[ci].active_idx];
+                                if (r->grammar_active() || r->needs_host_logits() ||
+                                    r->penalty_tracker.active() || r->dry_tracker.is_armed() ||
+                                    r->think_tracker.end_message_bias() != 0.0f) {
+                                    can_gpu_sample_prefill = false;
+                                    break;
+                                }
+                            }
+                        }
+                        bool used_gpu_prefill_sample = false;
+                        if (can_gpu_sample_prefill) {
+                            std::vector<float> bp_temps(K), bp_top_ps(K), bp_min_ps(K);
+                            std::vector<int> bp_top_ks(K);
+                            std::vector<std::mt19937*> bp_rngs(K);
+                            for (int ci = 0; ci < K; ++ci) {
+                                auto& r = active[cands[ci].active_idx];
+                                bp_temps[ci] = r->temperature;
+                                bp_top_ps[ci] = r->top_p;
+                                bp_min_ps[ci] = r->min_p;
+                                bp_top_ks[ci] = r->top_k;
+                                bp_rngs[ci] = &r->rng;
+                            }
+                            used_gpu_prefill_sample = try_forward_batch_prefill_sampled_compat(
+                                model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
+                                bp_slots.data(), bp_starts.data(), K, T_total,
+                                bp_temps.data(), bp_top_ps.data(), bp_rngs.data(),
+                                bp_out.data(), bp_top_ks.data(), bp_min_ps.data());
+                        }
+                        if (!used_gpu_prefill_sample) {
+                            std::vector<float> bp_logits;
+                            forward_batch_prefill_logits_compat(
+                                model_, bp_tokens.data(), bp_offsets.data(), bp_lens.data(),
+                                bp_slots.data(), bp_starts.data(), K, T_total, bp_logits);
+                            const int V_stride = (int)(bp_logits.size() / (size_t)K);
+                            const int V_sample = std::min(V_stride, model_.cfg.unpadded_vocab_size);
+                            for (int ci = 0; ci < K; ++ci) {
+                                auto& r = active[cands[ci].active_idx];
+                                float* row = bp_logits.data() + (size_t)ci * (size_t)V_stride;
+                                if (r->temperature > 0.0f) {
+                                    bp_out[ci] = sample_token(
+                                        row, V_sample, r->temperature, r->top_p, r->rng,
+                                        model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+                                } else {
+                                    bp_out[ci] = argmax_token(row, V_sample);
+                                }
                             }
                         }
                     }

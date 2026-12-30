@@ -1740,7 +1740,8 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
     int Hkv,
     int kv_cap,
     int sliding_window,
-    int num_splits) {
+    int num_splits,
+    __half* __restrict__ out_half_scaled = nullptr) {
     constexpr int HD = 128;
     constexpr int BK = 16;
     constexpr int NWARPS = 4;
@@ -1785,6 +1786,9 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
                 const int h = h_base + hi;
                 const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d_base;
                 *reinterpret_cast<uint2*>(out + q_off) = z;
+                if (out_half_scaled) {
+                    *reinterpret_cast<uint2*>(out_half_scaled + q_off) = z;
+                }
             }
         }
         return;
@@ -1870,6 +1874,12 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
             ov.x = mg_pack_bf16x2((o_reg[hi][0] * inv_l) * s0, (o_reg[hi][1] * inv_l) * s1);
             ov.y = mg_pack_bf16x2((o_reg[hi][2] * inv_l) * s2, (o_reg[hi][3] * inv_l) * s3);
             *reinterpret_cast<uint2*>(out + q_off) = ov;
+            if (out_half_scaled) {
+                constexpr float kXScale = 0.0625f;
+                __half2* oh2 = reinterpret_cast<__half2*>(out_half_scaled + q_off);
+                oh2[0] = mg_bf16x2_u32_to_h2(ov.x, kXScale);
+                oh2[1] = mg_bf16x2_u32_to_h2(ov.y, kXScale);
+            }
         }
     } else {
         #pragma unroll
@@ -2054,7 +2064,8 @@ __global__ void mg_attn_gated_splitk_merge_kernel(
     __nv_bfloat16* __restrict__ out,
     int rows,
     int Hq,
-    int num_splits) {
+    int num_splits,
+    __half* __restrict__ out_half_scaled = nullptr) {
     constexpr int HD = 128;
     const int h = blockIdx.x;
     const int b = blockIdx.y;
@@ -2082,7 +2093,12 @@ __global__ void mg_attn_gated_splitk_merge_kernel(
     const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d;
     const float g = mg_bf2f(gate[q_off]);
     const float sig = 1.0f / (1.0f + expf(-g));
-    out[q_off] = mg_f2bf(val * sig);
+    const __nv_bfloat16 bf = mg_f2bf(val * sig);
+    out[q_off] = bf;
+    if (out_half_scaled) {
+        constexpr float kXScale = 0.0625f;
+        out_half_scaled[q_off] = __float2half_rn(mg_bf2f(bf) * kXScale);
+    }
 }
 
 __global__ void mg_nvfp4_lm_head_softcap_t1_nr2_kernel(
@@ -4068,21 +4084,28 @@ __global__ void mg_nvfp4_bf16_tc_gemm_coal256_v2_kernel(
             const uint32_t s_lo = (half == 0) ? sq.x : sq.z;
             const uint32_t s_hi = (half == 0) ? sq.y : sq.w;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.z : wq.x, src_lane);
-                const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.w : wq.y, src_lane);
-                const uint8_t sc_u8 = (uint8_t)(((ks < 4) ? s_lo : s_hi) >> ((ks & 3) * 8));
-                const __half2 sc2 = mg_e4m3_to_h2(sc_u8);
-                const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
-                const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
-                uint32_t b[2];
-                __builtin_memcpy(&b[0], &h0, 4);
-                __builtin_memcpy(&b[1], &h1, 4);
-                mg_mma_m16n8k16_f16(acc, a, b, acc);
+            for (int kp = 0; kp < 4; ++kp) {
+                const uint32_t sw = (kp < 2) ? s_lo : s_hi;
+                const uint16_t s16 = (kp & 1) ? (uint16_t)(sw >> 16) : (uint16_t)(sw & 0xFFFFu);
+                __half2 sc_pair[2];
+                mg_e4m3x2_to_h2_pair(s16, sc_pair[0], sc_pair[1]);
+                const int src_lane = quad_base | kp;
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = (kp << 1) | sub;
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
+                    const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, sub ? wq.z : wq.x, src_lane);
+                    const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, sub ? wq.w : wq.y, src_lane);
+                    const __half2 sc2 = sc_pair[sub];
+                    const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
+                    const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
+                    uint32_t b[2];
+                    __builtin_memcpy(&b[0], &h0, 4);
+                    __builtin_memcpy(&b[1], &h1, 4);
+                    mg_mma_m16n8k16_f16(acc, a, b, acc);
+                }
             }
         }
 
@@ -4273,21 +4296,28 @@ __global__ void mg_nvfp4_qkvg_tc_coal256_v2_kernel(
             const uint32_t s_lo = (half == 0) ? sq.x : sq.z;
             const uint32_t s_hi = (half == 0) ? sq.y : sq.w;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.z : wq.x, src_lane);
-                const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.w : wq.y, src_lane);
-                const uint8_t sc_u8 = (uint8_t)(((ks < 4) ? s_lo : s_hi) >> ((ks & 3) * 8));
-                const __half2 sc2 = mg_e4m3_to_h2(sc_u8);
-                const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
-                const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
-                uint32_t b[2];
-                __builtin_memcpy(&b[0], &h0, 4);
-                __builtin_memcpy(&b[1], &h1, 4);
-                mg_mma_m16n8k16_f16(acc, a, b, acc);
+            for (int kp = 0; kp < 4; ++kp) {
+                const uint32_t sw = (kp < 2) ? s_lo : s_hi;
+                const uint16_t s16 = (kp & 1) ? (uint16_t)(sw >> 16) : (uint16_t)(sw & 0xFFFFu);
+                __half2 sc_pair[2];
+                mg_e4m3x2_to_h2_pair(s16, sc_pair[0], sc_pair[1]);
+                const int src_lane = quad_base | kp;
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = (kp << 1) | sub;
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
+                    const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, sub ? wq.z : wq.x, src_lane);
+                    const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, sub ? wq.w : wq.y, src_lane);
+                    const __half2 sc2 = sc_pair[sub];
+                    const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
+                    const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
+                    uint32_t b[2];
+                    __builtin_memcpy(&b[0], &h0, 4);
+                    __builtin_memcpy(&b[1], &h1, 4);
+                    mg_mma_m16n8k16_f16(acc, a, b, acc);
+                }
             }
         }
 
@@ -4523,32 +4553,42 @@ __global__ void mg_nvfp4_gate_up_swiglu_tc_coal256_v2_kernel(
             const uint32_t su_lo = (half == 0) ? squ.x : squ.z;
             const uint32_t su_hi = (half == 0) ? squ.y : squ.w;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const int sc_shift = (ks & 3) * 8;
+            for (int kp = 0; kp < 4; ++kp) {
+                const uint32_t sgw = (kp < 2) ? sg_lo : sg_hi;
+                const uint32_t suw = (kp < 2) ? su_lo : su_hi;
+                const uint16_t sg16 = (kp & 1) ? (uint16_t)(sgw >> 16) : (uint16_t)(sgw & 0xFFFFu);
+                const uint16_t su16 = (kp & 1) ? (uint16_t)(suw >> 16) : (uint16_t)(suw & 0xFFFFu);
+                __half2 sg_pair[2], su_pair[2];
+                mg_e4m3x2_to_h2_pair(sg16, sg_pair[0], sg_pair[1]);
+                mg_e4m3x2_to_h2_pair(su16, su_pair[0], su_pair[1]);
+                const int src_lane = quad_base | kp;
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = (kp << 1) | sub;
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
 
-                const uint32_t wg_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.z : wqg.x, src_lane);
-                const uint32_t wg_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqg.w : wqg.y, src_lane);
-                const __half2 sg2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? sg_lo : sg_hi) >> sc_shift));
-                const __half2 hg0 = __hmul2(mg_e2m1x2_to_h2((wg_lo >> shift) & 0xFFu), sg2);
-                const __half2 hg1 = __hmul2(mg_e2m1x2_to_h2((wg_hi >> shift) & 0xFFu), sg2);
-                uint32_t bg[2];
-                __builtin_memcpy(&bg[0], &hg0, 4);
-                __builtin_memcpy(&bg[1], &hg1, 4);
-                mg_mma_m16n8k16_f16(acc_g, a, bg, acc_g);
+                    const uint32_t wg_lo = __shfl_sync(0xFFFFFFFFu, sub ? wqg.z : wqg.x, src_lane);
+                    const uint32_t wg_hi = __shfl_sync(0xFFFFFFFFu, sub ? wqg.w : wqg.y, src_lane);
+                    const __half2 sg2 = sg_pair[sub];
+                    const __half2 hg0 = __hmul2(mg_e2m1x2_to_h2((wg_lo >> shift) & 0xFFu), sg2);
+                    const __half2 hg1 = __hmul2(mg_e2m1x2_to_h2((wg_hi >> shift) & 0xFFu), sg2);
+                    uint32_t bg[2];
+                    __builtin_memcpy(&bg[0], &hg0, 4);
+                    __builtin_memcpy(&bg[1], &hg1, 4);
+                    mg_mma_m16n8k16_f16(acc_g, a, bg, acc_g);
 
-                const uint32_t wu_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.z : wqu.x, src_lane);
-                const uint32_t wu_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wqu.w : wqu.y, src_lane);
-                const __half2 su2 = mg_e4m3_to_h2((uint8_t)(((ks < 4) ? su_lo : su_hi) >> sc_shift));
-                const __half2 hu0 = __hmul2(mg_e2m1x2_to_h2((wu_lo >> shift) & 0xFFu), su2);
-                const __half2 hu1 = __hmul2(mg_e2m1x2_to_h2((wu_hi >> shift) & 0xFFu), su2);
-                uint32_t bu[2];
-                __builtin_memcpy(&bu[0], &hu0, 4);
-                __builtin_memcpy(&bu[1], &hu1, 4);
-                mg_mma_m16n8k16_f16(acc_u, a, bu, acc_u);
+                    const uint32_t wu_lo = __shfl_sync(0xFFFFFFFFu, sub ? wqu.z : wqu.x, src_lane);
+                    const uint32_t wu_hi = __shfl_sync(0xFFFFFFFFu, sub ? wqu.w : wqu.y, src_lane);
+                    const __half2 su2 = su_pair[sub];
+                    const __half2 hu0 = __hmul2(mg_e2m1x2_to_h2((wu_lo >> shift) & 0xFFu), su2);
+                    const __half2 hu1 = __hmul2(mg_e2m1x2_to_h2((wu_hi >> shift) & 0xFFu), su2);
+                    uint32_t bu[2];
+                    __builtin_memcpy(&bu[0], &hu0, 4);
+                    __builtin_memcpy(&bu[1], &hu1, 4);
+                    mg_mma_m16n8k16_f16(acc_u, a, bu, acc_u);
+                }
             }
         }
 
@@ -4778,21 +4818,28 @@ __global__ void mg_nvfp4_lm_head_softcap_tc_coal256_v2_kernel(
             const uint32_t s_lo = (half == 0) ? sq.x : sq.z;
             const uint32_t s_hi = (half == 0) ? sq.y : sq.w;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.z : wq.x, src_lane);
-                const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.w : wq.y, src_lane);
-                const uint8_t sc_u8 = (uint8_t)(((ks < 4) ? s_lo : s_hi) >> ((ks & 3) * 8));
-                const __half2 sc2 = mg_e4m3_to_h2(sc_u8);
-                const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
-                const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
-                uint32_t b[2];
-                __builtin_memcpy(&b[0], &h0, 4);
-                __builtin_memcpy(&b[1], &h1, 4);
-                mg_mma_m16n8k16_f16(acc, a, b, acc);
+            for (int kp = 0; kp < 4; ++kp) {
+                const uint32_t sw = (kp < 2) ? s_lo : s_hi;
+                const uint16_t s16 = (kp & 1) ? (uint16_t)(sw >> 16) : (uint16_t)(sw & 0xFFFFu);
+                __half2 sc_pair[2];
+                mg_e4m3x2_to_h2_pair(s16, sc_pair[0], sc_pair[1]);
+                const int src_lane = quad_base | kp;
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = (kp << 1) | sub;
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
+                    const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, sub ? wq.z : wq.x, src_lane);
+                    const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, sub ? wq.w : wq.y, src_lane);
+                    const __half2 sc2 = sc_pair[sub];
+                    const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
+                    const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
+                    uint32_t b[2];
+                    __builtin_memcpy(&b[0], &h0, 4);
+                    __builtin_memcpy(&b[1], &h1, 4);
+                    mg_mma_m16n8k16_f16(acc, a, b, acc);
+                }
             }
         }
 
@@ -4816,13 +4863,24 @@ __global__ void mg_nvfp4_lm_head_softcap_tc_coal256_v2_kernel(
     const int gm0 = m0 + group;
     const int gm1 = m0 + group + 8;
     const int gn0 = n0 + wid * 8 + tid_g * 2;
+    const bool even_v = ((V & 1) == 0);
     if (gm0 < M) {
-        if (gn0 < V) logits_out[(size_t)gm0 * (size_t)V + (size_t)gn0] = finish(acc[0]);
-        if (gn0 + 1 < V) logits_out[(size_t)gm0 * (size_t)V + (size_t)(gn0 + 1)] = finish(acc[1]);
+        if (gn0 + 1 < V && even_v) {
+            *reinterpret_cast<float2*>(logits_out + (size_t)gm0 * (size_t)V + (size_t)gn0) =
+                make_float2(finish(acc[0]), finish(acc[1]));
+        } else {
+            if (gn0 < V) logits_out[(size_t)gm0 * (size_t)V + (size_t)gn0] = finish(acc[0]);
+            if (gn0 + 1 < V) logits_out[(size_t)gm0 * (size_t)V + (size_t)(gn0 + 1)] = finish(acc[1]);
+        }
     }
     if (gm1 < M) {
-        if (gn0 < V) logits_out[(size_t)gm1 * (size_t)V + (size_t)gn0] = finish(acc[2]);
-        if (gn0 + 1 < V) logits_out[(size_t)gm1 * (size_t)V + (size_t)(gn0 + 1)] = finish(acc[3]);
+        if (gn0 + 1 < V && even_v) {
+            *reinterpret_cast<float2*>(logits_out + (size_t)gm1 * (size_t)V + (size_t)gn0) =
+                make_float2(finish(acc[2]), finish(acc[3]));
+        } else {
+            if (gn0 < V) logits_out[(size_t)gm1 * (size_t)V + (size_t)gn0] = finish(acc[2]);
+            if (gn0 + 1 < V) logits_out[(size_t)gm1 * (size_t)V + (size_t)(gn0 + 1)] = finish(acc[3]);
+        }
     }
 }
 
@@ -4961,21 +5019,28 @@ __global__ void mg_nvfp4_lm_head_argmax_stage1_kernel(
             const uint32_t s_lo = (half == 0) ? sq.x : sq.z;
             const uint32_t s_hi = (half == 0) ? sq.y : sq.w;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int ko = half * 128 + ks * 16;
-                uint32_t a[4];
-                mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
-                const int src_lane = quad_base | (ks >> 1);
-                const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.z : wq.x, src_lane);
-                const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, (ks & 1) ? wq.w : wq.y, src_lane);
-                const uint8_t sc_u8 = (uint8_t)(((ks < 4) ? s_lo : s_hi) >> ((ks & 3) * 8));
-                const __half2 sc2 = mg_e4m3_to_h2(sc_u8);
-                const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
-                const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
-                uint32_t b[2];
-                __builtin_memcpy(&b[0], &h0, 4);
-                __builtin_memcpy(&b[1], &h1, 4);
-                mg_mma_m16n8k16_f16(acc, a, b, acc);
+            for (int kp = 0; kp < 4; ++kp) {
+                const uint32_t sw = (kp < 2) ? s_lo : s_hi;
+                const uint16_t s16 = (kp & 1) ? (uint16_t)(sw >> 16) : (uint16_t)(sw & 0xFFFFu);
+                __half2 sc_pair[2];
+                mg_e4m3x2_to_h2_pair(s16, sc_pair[0], sc_pair[1]);
+                const int src_lane = quad_base | kp;
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int ks = (kp << 1) | sub;
+                    const int ko = half * 128 + ks * 16;
+                    uint32_t a[4];
+                    mg_load_sh_a_m16k16(a, sh_A[cur], group, tid_g, ko, ld_a_row, ld_a_col);
+                    const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, sub ? wq.z : wq.x, src_lane);
+                    const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, sub ? wq.w : wq.y, src_lane);
+                    const __half2 sc2 = sc_pair[sub];
+                    const __half2 h0 = __hmul2(mg_e2m1x2_to_h2((w_lo >> shift) & 0xFFu), sc2);
+                    const __half2 h1 = __hmul2(mg_e2m1x2_to_h2((w_hi >> shift) & 0xFFu), sc2);
+                    uint32_t b[2];
+                    __builtin_memcpy(&b[0], &h0, 4);
+                    __builtin_memcpy(&b[1], &h1, 4);
+                    mg_mma_m16n8k16_f16(acc, a, b, acc);
+                }
             }
         }
 
@@ -8011,7 +8076,8 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_gqa16_splitk_tc_kernel(
     int Hkv,
     int kv_cap,
     int sliding_window,
-    int num_splits) {
+    int num_splits,
+    __half* __restrict__ out_half_scaled = nullptr) {
     constexpr int HD = 128;
     constexpr int HD_PAD = 136; // +8 bf16 (16B aligned) eliminates SMEM bank conflicts
     constexpr int NWARPS = 4;
@@ -8065,6 +8131,9 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_gqa16_splitk_tc_kernel(
                 const int h = kv_head * 16 + hi;
                 const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d4;
                 *reinterpret_cast<uint2*>(out + q_off) = z2;
+                if (out_half_scaled) {
+                    *reinterpret_cast<uint2*>(out_half_scaled + q_off) = z2;
+                }
             }
         }
         return;
@@ -8363,6 +8432,12 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_gqa16_splitk_tc_kernel(
             ov.x = mg_pack_bf16x2((go.x * inv_l) * sg0, (go.y * inv_l) * sg1);
             ov.y = mg_pack_bf16x2((go.z * inv_l) * sg2, (go.w * inv_l) * sg3);
             *reinterpret_cast<uint2*>(out + q_off) = ov;
+            if (out_half_scaled) {
+                constexpr float kXScale = 0.0625f;
+                __half2* oh2 = reinterpret_cast<__half2*>(out_half_scaled + q_off);
+                oh2[0] = mg_bf16x2_u32_to_h2(ov.x, kXScale);
+                oh2[1] = mg_bf16x2_u32_to_h2(ov.y, kXScale);
+            }
         }
     }
 }
@@ -8579,7 +8654,8 @@ void launch_mg_attn_gated_batch(
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk,
     int batch_attn_fast,
-    int sm_count) {
+    int sm_count,
+    __half* out_half_scaled) {
     if (B <= 0) return;
     const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
                               splitk->max_rows >= B && splitk->max_Hq >= Hq && splitk->max_splits >= 1);
@@ -8591,7 +8667,8 @@ void launch_mg_attn_gated_batch(
             mg_attn_gated_gqa16_splitk_tc_kernel<true><<<grid, dim3(128), 0, stream>>>(
                 q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
                 splitk->m, splitk->l, splitk->o,
-                d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits);
+                d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits,
+                (num_splits == 1) ? out_half_scaled : nullptr);
         } else {
             const int g = Hq / Hkv;
             dim3 grid(Hkv, num_splits, B);
@@ -8600,7 +8677,8 @@ void launch_mg_attn_gated_batch(
                 mg_attn_gated_gqa_splitk_kernel<HPW, true><<<grid, dim3(128), 0, stream>>>(
                     q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
                     splitk->m, splitk->l, splitk->o,
-                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits);
+                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits,
+                    (num_splits == 1) ? out_half_scaled : nullptr);
             };
             if (g == 16) {
                 launch_gqa(std::integral_constant<int, 4>{});
@@ -8612,7 +8690,7 @@ void launch_mg_attn_gated_batch(
         }
         if (num_splits > 1) {
             mg_attn_gated_splitk_merge_kernel<<<dim3(Hq, B), dim3(128), 0, stream>>>(
-                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, num_splits);
+                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, num_splits, out_half_scaled);
         }
         return;
     }
@@ -8622,6 +8700,9 @@ void launch_mg_attn_gated_batch(
     mg_attn_gated_batch_kernel<<<grid, dim3(nwarps * 32), shmem, stream>>>(
         q, gate, d_k_caches, d_v_caches, out, d_positions,
         B, Hq, Hkv, HD, kv_cap, sliding_window);
+    if (out_half_scaled) {
+        launch_mg_bf16_to_scaled_half(out, out_half_scaled, B, Hq * HD, stream);
+    }
 }
 
 void launch_mg_nvfp4_lm_head_softcap(
@@ -8767,7 +8848,8 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int pipe_mode,
     size_t splitk_buf_floats,
     const __half* x_half_scaled,
-    bool coal256_v2) {
+    bool coal256_v2,
+    int max_split_k) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if ((K & 127) != 0) {
         launch_mg_nvfp4_gemv(x, w_fp4, w_sc, global_scale, y, M, N, K, stream);
@@ -8779,7 +8861,7 @@ void launch_mg_nvfp4_bf16_tc_gemm(
             constexpr int BN = BN_WARPS * 8;
             const size_t mn_sz = (size_t)M * (size_t)N;
             if (coal256_v2 && x_half_scaled != nullptr) {
-                const bool can_sk4 = (splitk_buf != nullptr && K >= 4096 &&
+                const bool can_sk4 = (max_split_k >= 4 && splitk_buf != nullptr && K >= 4096 &&
                                       splitk_buf_floats >= 4u * mn_sz);
                 if (can_sk4) {
                     constexpr int SK = 4;
@@ -8792,7 +8874,7 @@ void launch_mg_nvfp4_bf16_tc_gemm(
                         splitk_buf, y, global_scale * 16.0f, mn);
                     return;
                 }
-                const bool can_sk2 = (splitk_buf != nullptr && K >= 4096 &&
+                const bool can_sk2 = (max_split_k >= 2 && splitk_buf != nullptr && K >= 4096 &&
                                       ((splitk_buf_floats == 0 && N <= 8192) || splitk_buf_floats >= 2u * mn_sz));
                 if (can_sk2) {
                     constexpr int SK = 2;
@@ -11316,14 +11398,16 @@ void launch_mg_attn_gated_cascade_batch(
     int kv_cap,
     int prefix_splits,
     cudaStream_t stream,
-    const MuseGlimmerCudaAttnSplitkScratch* splitk) {
+    const MuseGlimmerCudaAttnSplitkScratch* splitk,
+    __half* out_half_scaled) {
     if (B <= 0) return;
     const int total_splits = prefix_splits + 1;
     const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
                               splitk->max_rows >= B && splitk->max_Hq >= Hq && splitk->max_splits >= total_splits);
     if (!has_scratch || prefix_splits <= 0 || !d_common_prefix_len || !muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD)) {
         launch_mg_attn_gated_batch(
-            q, gate, d_k_caches, d_v_caches, out, d_positions, B, Hq, Hkv, HD, kv_cap, 0, stream, splitk);
+            q, gate, d_k_caches, d_v_caches, out, d_positions, B, Hq, Hkv, HD, kv_cap, 0, stream, splitk,
+            0, 188, out_half_scaled);
         return;
     }
     const int g = Hq / Hkv;
@@ -11353,7 +11437,7 @@ void launch_mg_attn_gated_cascade_batch(
             d_positions, d_common_prefix_len, B, Hq, Hkv, kv_cap, prefix_splits, total_splits);
     }
     mg_attn_gated_splitk_merge_kernel<<<dim3(Hq, B), dim3(128), 0, stream>>>(
-        splitk->m, splitk->l, splitk->o, gate, out, B, Hq, total_splits);
+        splitk->m, splitk->l, splitk->o, gate, out, B, Hq, total_splits, out_half_scaled);
 }
 
 void launch_mg_gather_pinforge_ptrs(

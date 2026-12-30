@@ -168,7 +168,7 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
-    enum class MgBatchPrefillMode : uint8_t { Off = 0, Exact = 1, PackedNvfp4 = 2 };
+    using MgBatchPrefillMode = ink::MgBatchPrefillMode;
     MgBatchPrefillMode batch_prefill_mode = MgBatchPrefillMode::Off;
     bool use_batch_prefill = false;
     bool cold_slots = false;
@@ -192,7 +192,7 @@ public:
     bool use_coal256_v2 = false;
     bool use_gate_up_sk2 = false;
     bool use_ffn_w4a4_tc = false;
-    bool use_batch_decode_fast = false;
+    int batch_decode_fast_mode = 0;
     int batch_attn_fast_mode = 0;
     int verify_fast_epilogue_mode = 0;
     bool use_vcap_dense_prior = false;
@@ -387,10 +387,15 @@ public:
                decode_lt_lm_head_min_b != 1 && mg_prefill_cache_supported(kv_int2, kvqsa_loaded_);
     }
     bool batch_prefill_slice_supported(int rows) const {
-        return mg_prefill_slice_supported(rows);
+        return mg_prefill_slice_supported_mode(rows, batch_prefill_mode);
     }
     int batch_prefill_max_seqs() const {
         return std::min(max_slots, max_batch_rows_);
+    }
+    bool batch_prefill_sampled_enabled() const {
+        return batch_prefill_enabled() && radix_sampler &&
+               d_sample_params != nullptr && h_sample_params_pinned != nullptr &&
+               h_out_ids_pinned != nullptr;
     }
     void forward_batch_prefill_gpu(
         const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
@@ -399,12 +404,20 @@ public:
         const int* h_offsets, const int* h_lens, int K,
         const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
         bool allow_nvfp4_ge256);
+    void linear_proj_packed_bf16(
+        int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void forward_batch_prefill_greedy(
         const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
         const int* h_slots, const int* h_start_pos, int K, int T_total, int32_t* h_out_tokens);
     void forward_batch_prefill_logits(
         const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
         const int* h_slots, const int* h_start_pos, int K, int T_total, std::vector<float>& h_logits_flat);
+    bool forward_batch_prefill_sampled(
+        const int32_t* h_tokens, const int* h_offsets, const int* h_lens,
+        const int* h_slots, const int* h_start_pos, int K, int T_total,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr);
     bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
     }
@@ -644,7 +657,7 @@ private:
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
-                     const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false);
+                     const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false, int max_split_k = 4);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);

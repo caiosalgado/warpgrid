@@ -556,8 +556,28 @@ inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
-inline bool muse_glimmer_parse_batch_decode_fast(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+inline int muse_glimmer_parse_batch_decode_fast(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 0;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 0;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 0;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0' || v <= 0) return 0;
+    return (v >= 2) ? 2 : 1;
+}
+
+inline constexpr int muse_glimmer_o_proj_max_splitk(int batch_decode_fast_mode) {
+    return (batch_decode_fast_mode >= 2) ? 2 : 4;
+}
+
+inline constexpr bool muse_glimmer_batch_decode_use_gate_up_sk2(
+    int batch_decode_fast_mode, bool use_gate_up_sk2) {
+    if (batch_decode_fast_mode == 1) return true;
+    if (batch_decode_fast_mode >= 2) return use_gate_up_sk2;
+    return false;
 }
 
 inline int muse_glimmer_parse_batch_attn_fast_mode(const char* env_val) {

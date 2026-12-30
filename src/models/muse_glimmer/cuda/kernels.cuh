@@ -285,7 +285,8 @@ void launch_mg_attn_gated_batch(
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
     int batch_attn_fast = 0,
-    int sm_count = 188);
+    int sm_count = 188,
+    __half* out_half_scaled = nullptr);
 
 void launch_mg_nvfp4_lm_head_softcap(
     const __nv_bfloat16* x,
@@ -341,7 +342,8 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int pipe_mode = 0,
     size_t splitk_buf_floats = 0,
     const __half* x_half_scaled = nullptr,
-    bool coal256_v2 = false);
+    bool coal256_v2 = false,
+    int max_split_k = 4);
 
 void launch_mg_argmax_f32(
     const float* logits,
@@ -554,7 +556,8 @@ void launch_mg_attn_gated_cascade_batch(
     int kv_cap,
     int prefix_splits,
     cudaStream_t stream,
-    const MuseGlimmerCudaAttnSplitkScratch* splitk);
+    const MuseGlimmerCudaAttnSplitkScratch* splitk,
+    __half* out_half_scaled = nullptr);
 
 void launch_mg_gather_pinforge_ptrs(
     const int32_t* d_batch_slots,
