@@ -284,7 +284,7 @@ void launch_mg_attn_gated_batch(
     int sliding_window,
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
-    bool batch_attn_fast = false,
+    int batch_attn_fast = 0,
     int sm_count = 188);
 
 void launch_mg_nvfp4_lm_head_softcap(

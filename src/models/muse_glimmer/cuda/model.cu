@@ -387,7 +387,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     use_gate_up_sk2 = muse_glimmer_parse_gate_up_sk2(std::getenv("WARPGRID_MG_GATE_UP_SK2"));
     use_ffn_w4a4_tc = has_sm120_tc && muse_glimmer_parse_ffn_w4a4_tc(std::getenv("WARPGRID_MG_FFN_W4A4_TC"));
     use_batch_decode_fast = muse_glimmer_parse_batch_decode_fast(std::getenv("WARPGRID_MG_BATCH_DECODE_FAST"));
-    use_batch_attn_fast = muse_glimmer_parse_batch_attn_fast(std::getenv("WARPGRID_MG_BATCH_ATTN_FAST"));
+    batch_attn_fast_mode = muse_glimmer_parse_batch_attn_fast_mode(std::getenv("WARPGRID_MG_BATCH_ATTN_FAST"));
     verify_fast_epilogue_mode = muse_glimmer_parse_verify_fast_epilogue_mode(
         std::getenv("WARPGRID_MG_VERIFY_FAST_EPILOGUE"));
     use_vcap_dense_prior = muse_glimmer_parse_vcap_dense_prior(
@@ -958,7 +958,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
             use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF");
     if (coal256_pipe_mode > 0 || use_coal256_v2 || use_gate_up_sk2 || use_ffn_w4a4_tc ||
-        use_batch_decode_fast || use_batch_attn_fast ||
+        use_batch_decode_fast || batch_attn_fast_mode > 0 ||
         verify_fast_epilogue_mode > 0 || use_vcap_dense_prior ||
         verify_splitk_tc_splits > 0 ||
         use_verify_argmax_par || use_df2_fast_commit || t1_exact.any_enabled() ||
@@ -971,7 +971,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0,
                 use_gate_up_sk2 ? 1 : 0, use_ffn_w4a4_tc ? 1 : 0,
-                use_batch_decode_fast ? 1 : 0, use_batch_attn_fast ? 1 : 0,
+                use_batch_decode_fast ? 1 : 0, batch_attn_fast_mode,
                 verify_fast_epilogue_mode, use_vcap_dense_prior ? 1 : 0,
                 verify_splitk_tc_splits,
                 use_verify_argmax_par ? 1 : 0, use_df2_fast_commit ? 1 : 0, decode_lt_lm_head_min_b,
@@ -2915,7 +2915,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 launch_mg_attn_gated_batch(
                     d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
                     B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk,
-                    use_batch_attn_fast, sm_count_);
+                    batch_attn_fast_mode, sm_count_);
             }
         }
 

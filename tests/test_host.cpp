@@ -48458,6 +48458,23 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("yes"));
         EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast("1"));
         EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast(" 1 "));
+        EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast("2"));
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("   "), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("2x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("yes"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("5"), 2);
+        EXPECT_TRUE(ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 128, 2048));
+        EXPECT_TRUE(ink::muse_glimmer_gqa16_splitk_tc_eligible(16, 1, 128, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 4, 128, 2048)); // GQA-8 != 16
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 64, 2048));  // HD != 128
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 128, 0));    // kv_cap <= 0
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 0, 128, 2048)); // Hkv <= 0
         // Default-OFF unchanged
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 2048, true, true, 32, false, 188), 2);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(16, 2, 0, 2048, true, true, 32, false, 188), 1);
@@ -48632,21 +48649,36 @@ int main(int argc, char** argv) {
         EXPECT_EQ(t1_w4d.attn_fast, 3);
         EXPECT_EQ(t1_w4d.gemv_fast, 0);
         EXPECT_TRUE(!t1_w4d.argmax_par);
-        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 3);
+        const auto t1_tc = ink::muse_glimmer_t1_exact_resolve(0, 4, -1, -1);
+        EXPECT_EQ(t1_tc.attn_fast, 4);
+        EXPECT_EQ(t1_tc.gemv_fast, 0);
+        EXPECT_TRUE(!t1_tc.argmax_par);
+        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 4);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(0), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(1), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(2), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(3), 48);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(4), 48);
 
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 1));
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 3));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 4));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(2, 32, 2, 128, 1));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 3));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(2, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 4, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 0, 4));
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 2), 32);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 1), 8);
-        // W4D T1_ATTN_FAST=3: S=48 for both SWA and Full layers (192 blocks = 1.02 waves on 188 SMs)
+        // W4D T1_ATTN_FAST=3 & TC T1_ATTN_FAST=4: S=48 for both SWA and Full layers
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 3), 48);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 4), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 4), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 255, 2048, false, true, 48, 4), 1);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, false, true, 48, 3), 48);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 1023, 2048, false, true, 48, 3), 32);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 511, 2048, false, true, 48, 3), 16);

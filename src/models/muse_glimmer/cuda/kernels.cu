@@ -7990,6 +7990,381 @@ __global__ void mg_df2_block_attn_split_reduce_kernel(
     *reinterpret_cast<uint32_t*>(out + off) = mg_pack_bf16x2(go0 * inv_l, go1 * inv_l);
 }
 
+template <bool IS_BATCH>
+__global__ __launch_bounds__(128, 2) void mg_attn_gated_gqa16_splitk_tc_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    __nv_bfloat16* const* __restrict__ d_k_caches,
+    __nv_bfloat16* const* __restrict__ d_v_caches,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    const int32_t* __restrict__ d_positions,
+    int start_pos_fallback,
+    int rows,
+    int Hq,
+    int Hkv,
+    int kv_cap,
+    int sliding_window,
+    int num_splits) {
+    constexpr int HD = 128;
+    constexpr int HD_PAD = 136; // +8 bf16 (16B aligned) eliminates SMEM bank conflicts
+    constexpr int NWARPS = 4;
+    constexpr int BK_W = 16;
+    constexpr int BK = NWARPS * BK_W; // 64 KV tokens per iteration
+
+    const int b = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int split_id = blockIdx.z;
+    if (b >= rows || kv_head >= Hkv || split_id >= num_splits || Hq != Hkv * 16) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int tid_g = lane & 3;
+
+    const int pos = IS_BATCH ? d_positions[b] : (d_positions ? *d_positions : start_pos_fallback);
+    const __nv_bfloat16* kc = IS_BATCH ? d_k_caches[b] : k_cache;
+    const __nv_bfloat16* vc = IS_BATCH ? d_v_caches[b] : v_cache;
+
+    const int k_all_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+    const int k_all_end = (pos >= 0) ? (pos + 1) : 0;
+    const int total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0;
+    const int raw_chunk = (total_k + num_splits - 1) / num_splits;
+    const int aligned_chunk = (raw_chunk + BK_W - 1) & ~(BK_W - 1);
+    const int chunk = (aligned_chunk > 0) ? aligned_chunk : BK_W;
+    const int k_begin = k_all_start + split_id * chunk;
+    const int k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+
+    if (k_begin >= k_end) {
+        if (num_splits > 1) {
+            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int d4 = lane * 4;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int hi = wid * 4 + k;
+                const int h = kv_head * 16 + hi;
+                const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+                *reinterpret_cast<float4*>(partial_o + ml_idx * (size_t)HD + (size_t)d4) = z4;
+                if (lane == 0) {
+                    partial_m[ml_idx] = -FLT_MAX;
+                    partial_l[ml_idx] = 0.0f;
+                }
+            }
+        } else {
+            const uint2 z2 = make_uint2(0u, 0u);
+            const int d4 = lane * 4;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int hi = wid * 4 + k;
+                const int h = kv_head * 16 + hi;
+                const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d4;
+                *reinterpret_cast<uint2*>(out + q_off) = z2;
+            }
+        }
+        return;
+    }
+
+    // Total static SMEM: 4,352 B + 34,816 B = 39,168 B (38.25 KiB <= 48 KiB) -> 2 CTAs/SM.
+    __shared__ __align__(16) uint16_t sh_q[16][HD_PAD];
+    union KvOrMerge {
+        struct {
+            uint16_t k[BK][HD_PAD];
+            uint16_t v[BK][HD_PAD];
+        } kv;
+        struct {
+            float o[NWARPS][16][HD];
+            float m[NWARPS][16];
+            float l[NWARPS][16];
+        } merge;
+    };
+    static_assert(sizeof(sh_q) + sizeof(KvOrMerge) == 39168u,
+                  "mg_attn_gated_gqa16_splitk_tc_kernel SMEM must be 39,168 B (38.25 KiB)");
+    __shared__ __align__(16) KvOrMerge u;
+
+    // Load all 16 Q-heads for (b, kv_head) ONCE via coalesced 16B cp.async.cg (256 uint4s / 128 threads = 2/thread).
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = threadIdx.x + i * 128;
+        const int hi = idx >> 4;
+        const int c8 = (idx & 15) << 3;
+        const int h = kv_head * 16 + hi;
+        const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)c8;
+        mg_cp_async_cg_16(&sh_q[hi][c8], q + q_off);
+    }
+    mg_cp_async_commit();
+    mg_cp_async_wait_0();
+    __syncthreads();
+
+    const float scale = rsqrtf((float)HD);
+    const int h0 = group;
+    const int h1 = group + 8;
+    const int kv_base = wid * BK_W;
+    const int load_tk0 = threadIdx.x >> 4;       // 0..7
+    const int load_c8 = (threadIdx.x & 15) << 3; // 0, 8, ..., 120
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ld_q_row = ((lane & 8) ? 8 : 0) + (lane & 7);
+    const int ld_q_col_off = (lane & 16) ? 8 : 0;
+    const int ld_k_row_off = lane & 7;
+    const int ld_k_col_off = (lane & 8) ? 8 : 0;
+    const int ld_v_row_off = ((lane & 8) ? 8 : 0) + (lane & 7);
+#endif
+
+    float m0 = -FLT_MAX, m1 = -FLT_MAX;
+    float l0 = 0.0f, l1 = 0.0f;
+    float o_acc[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o_acc[dt][0] = 0.0f;
+        o_acc[dt][1] = 0.0f;
+        o_acc[dt][2] = 0.0f;
+        o_acc[dt][3] = 0.0f;
+    }
+
+    for (int kb = k_begin; kb < k_end; kb += BK) {
+        const int tile_len = (kb + BK <= k_end) ? BK : (k_end - kb);
+        const int base_slot = (kv_cap >= 8) ? ((kb + load_tk0) % kv_cap) : 0;
+
+        // Commit group A: cooperative K[0..63] load via cp.async.cg (8 uint4s/thread)
+        {
+            int slot = base_slot;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int tk = r * 8 + load_tk0;
+                if (tk < tile_len) {
+                    const int s_k = (kv_cap >= 8) ? slot : ((kb + tk) % kv_cap);
+                    const size_t base = ((size_t)s_k * (size_t)Hkv + (size_t)kv_head) * (size_t)HD + (size_t)load_c8;
+                    mg_cp_async_cg_16(&u.kv.k[tk][load_c8], kc + base);
+                } else {
+                    *reinterpret_cast<uint4*>(&u.kv.k[tk][load_c8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+                slot += 8;
+                if (slot >= kv_cap) slot -= kv_cap;
+            }
+        }
+        mg_cp_async_commit();
+
+        // Commit group B: cooperative V[0..63] load overlapped with Q@K^T + online softmax
+        {
+            int slot = base_slot;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int tk = r * 8 + load_tk0;
+                if (tk < tile_len) {
+                    const int s_k = (kv_cap >= 8) ? slot : ((kb + tk) % kv_cap);
+                    const size_t base = ((size_t)s_k * (size_t)Hkv + (size_t)kv_head) * (size_t)HD + (size_t)load_c8;
+                    mg_cp_async_cg_16(&u.kv.v[tk][load_c8], vc + base);
+                } else {
+                    *reinterpret_cast<uint4*>(&u.kv.v[tk][load_c8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+                slot += 8;
+                if (slot >= kv_cap) slot -= kv_cap;
+            }
+        }
+        mg_cp_async_commit();
+
+        // Wait for K group while V stays in flight
+        mg_cp_async_wait<1>();
+        __syncthreads();
+
+        const int t_base = kb + kv_base;
+        const bool warp_active = (t_base < k_end);
+        uint32_t pa[4] = {0u, 0u, 0u, 0u};
+
+        if (warp_active) {
+            float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int d0 = 0; d0 < HD; d0 += 16) {
+                uint32_t a[4];
+                uint32_t bk0[2], bk1[2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                mg_ldmatrix_x4(a[0], a[1], a[2], a[3], &sh_q[ld_q_row][d0 + ld_q_col_off]);
+                mg_ldmatrix_x2(bk0[0], bk0[1], &u.kv.k[kv_base + ld_k_row_off][d0 + ld_k_col_off]);
+                mg_ldmatrix_x2(bk1[0], bk1[1], &u.kv.k[kv_base + 8 + ld_k_row_off][d0 + ld_k_col_off]);
+#else
+                a[0] = *reinterpret_cast<const uint32_t*>(&sh_q[h0][d0 + tid_g * 2]);
+                a[1] = *reinterpret_cast<const uint32_t*>(&sh_q[h1][d0 + tid_g * 2]);
+                a[2] = *reinterpret_cast<const uint32_t*>(&sh_q[h0][d0 + tid_g * 2 + 8]);
+                a[3] = *reinterpret_cast<const uint32_t*>(&sh_q[h1][d0 + tid_g * 2 + 8]);
+                bk0[0] = *reinterpret_cast<const uint32_t*>(&u.kv.k[kv_base + group][d0 + tid_g * 2]);
+                bk0[1] = *reinterpret_cast<const uint32_t*>(&u.kv.k[kv_base + group][d0 + tid_g * 2 + 8]);
+                bk1[0] = *reinterpret_cast<const uint32_t*>(&u.kv.k[kv_base + group + 8][d0 + tid_g * 2]);
+                bk1[1] = *reinterpret_cast<const uint32_t*>(&u.kv.k[kv_base + group + 8][d0 + tid_g * 2 + 8]);
+#endif
+                mg_mma_m16n8k16_bf16(s0, a, bk0, s0);
+                mg_mma_m16n8k16_bf16(s1, a, bk1, s1);
+            }
+
+            const int kc0 = t_base + tid_g * 2;
+            const int kc1 = kc0 + 1;
+            const int kc2 = kc0 + 8;
+            const int kc3 = kc0 + 9;
+            const bool v0 = (kc0 < k_end);
+            const bool v1 = (kc1 < k_end);
+            const bool v2 = (kc2 < k_end);
+            const bool v3 = (kc3 < k_end);
+            s0[0] = v0 ? (s0[0] * scale) : -FLT_MAX;
+            s0[1] = v1 ? (s0[1] * scale) : -FLT_MAX;
+            s1[0] = v2 ? (s1[0] * scale) : -FLT_MAX;
+            s1[1] = v3 ? (s1[1] * scale) : -FLT_MAX;
+            s0[2] = v0 ? (s0[2] * scale) : -FLT_MAX;
+            s0[3] = v1 ? (s0[3] * scale) : -FLT_MAX;
+            s1[2] = v2 ? (s1[2] * scale) : -FLT_MAX;
+            s1[3] = v3 ? (s1[3] * scale) : -FLT_MAX;
+
+            float rm0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2));
+            float rm1 = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2));
+
+            const float m0_new = fmaxf(m0, rm0);
+            const float m1_new = fmaxf(m1, rm1);
+            const bool rescale0 = (m0_new != m0);
+            const bool rescale1 = (m1_new != m1);
+            const float alpha0 = rescale0 ? ((l0 > 0.0f) ? expf(m0 - m0_new) : 0.0f) : 1.0f;
+            const float alpha1 = rescale1 ? ((l1 > 0.0f) ? expf(m1 - m1_new) : 0.0f) : 1.0f;
+
+            const float p00 = v0 ? expf(s0[0] - m0_new) : 0.0f;
+            const float p01 = v1 ? expf(s0[1] - m0_new) : 0.0f;
+            const float p02 = v2 ? expf(s1[0] - m0_new) : 0.0f;
+            const float p03 = v3 ? expf(s1[1] - m0_new) : 0.0f;
+            const float p10 = v0 ? expf(s0[2] - m1_new) : 0.0f;
+            const float p11 = v1 ? expf(s0[3] - m1_new) : 0.0f;
+            const float p12 = v2 ? expf(s1[2] - m1_new) : 0.0f;
+            const float p13 = v3 ? expf(s1[3] - m1_new) : 0.0f;
+
+            float ps0 = p00 + p01 + p02 + p03;
+            ps0 += __shfl_xor_sync(0xFFFFFFFFu, ps0, 1);
+            ps0 += __shfl_xor_sync(0xFFFFFFFFu, ps0, 2);
+            float ps1 = p10 + p11 + p12 + p13;
+            ps1 += __shfl_xor_sync(0xFFFFFFFFu, ps1, 1);
+            ps1 += __shfl_xor_sync(0xFFFFFFFFu, ps1, 2);
+            l0 = l0 * alpha0 + ps0;
+            l1 = l1 * alpha1 + ps1;
+            m0 = m0_new;
+            m1 = m1_new;
+
+            pa[0] = mg_pack_bf16x2(p00, p01);
+            pa[1] = mg_pack_bf16x2(p10, p11);
+            pa[2] = mg_pack_bf16x2(p02, p03);
+            pa[3] = mg_pack_bf16x2(p12, p13);
+
+            if (rescale0) {
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    o_acc[dt][0] *= alpha0;
+                    o_acc[dt][1] *= alpha0;
+                }
+            }
+            if (rescale1) {
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    o_acc[dt][2] *= alpha1;
+                    o_acc[dt][3] *= alpha1;
+                }
+            }
+        }
+
+        // Wait for V group
+        mg_cp_async_wait_0();
+        __syncthreads();
+
+        if (warp_active) {
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                uint32_t vb[2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                mg_ldmatrix_x2_trans(vb[0], vb[1], &u.kv.v[kv_base + ld_v_row_off][dt * 8]);
+#else
+                const int d = dt * 8 + group;
+                const uint16_t vv0 = u.kv.v[kv_base + tid_g * 2][d];
+                const uint16_t vv1 = u.kv.v[kv_base + tid_g * 2 + 1][d];
+                const uint16_t vv2 = u.kv.v[kv_base + tid_g * 2 + 8][d];
+                const uint16_t vv3 = u.kv.v[kv_base + tid_g * 2 + 9][d];
+                vb[0] = (uint32_t)vv0 | ((uint32_t)vv1 << 16);
+                vb[1] = (uint32_t)vv2 | ((uint32_t)vv3 << 16);
+#endif
+                mg_mma_m16n8k16_bf16(o_acc[dt], pa, vb, o_acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // End-of-split 4-warp merge reusing u.merge inside the same 34,816 B union!
+    // Last K-loop iteration already ended with __syncthreads(), so u.kv is dead.
+    if (tid_g == 0) {
+        u.merge.m[wid][h0] = m0;
+        u.merge.l[wid][h0] = l0;
+        u.merge.m[wid][h1] = m1;
+        u.merge.l[wid][h1] = l1;
+    }
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        const int d0 = dt * 8 + tid_g * 2;
+        *reinterpret_cast<float2*>(&u.merge.o[wid][h0][d0]) = make_float2(o_acc[dt][0], o_acc[dt][1]);
+        *reinterpret_cast<float2*>(&u.merge.o[wid][h1][d0]) = make_float2(o_acc[dt][2], o_acc[dt][3]);
+    }
+    __syncthreads();
+
+    // All 128 threads cooperatively reduce across w=0..3 for 16 Q-heads x 128 dims (4 float4/thread, 100% coalesced).
+    const int d4 = lane * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int hi = wid * 4 + k;
+        const int h = kv_head * 16 + hi;
+        float gm = -FLT_MAX;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            if (u.merge.l[w][hi] > 0.0f) {
+                gm = fmaxf(gm, u.merge.m[w][hi]);
+            }
+        }
+        float gl = 0.0f;
+        float4 go = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            const float lw = u.merge.l[w][hi];
+            if (lw > 0.0f) {
+                const float sc = expf(u.merge.m[w][hi] - gm);
+                gl += lw * sc;
+                const float4 ow = *reinterpret_cast<const float4*>(&u.merge.o[w][hi][d4]);
+                go.x = fmaf(ow.x, sc, go.x);
+                go.y = fmaf(ow.y, sc, go.y);
+                go.z = fmaf(ow.z, sc, go.z);
+                go.w = fmaf(ow.w, sc, go.w);
+            }
+        }
+        if (num_splits > 1) {
+            const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+            *reinterpret_cast<float4*>(partial_o + ml_idx * (size_t)HD + (size_t)d4) = go;
+            if (lane == 0) {
+                partial_m[ml_idx] = gm;
+                partial_l[ml_idx] = gl;
+            }
+        } else {
+            const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d4;
+            const uint2 gv = *reinterpret_cast<const uint2*>(gate + q_off);
+            const float2 gf0 = mg_bf16x2_u32_to_f32x2(gv.x);
+            const float2 gf1 = mg_bf16x2_u32_to_f32x2(gv.y);
+            const float sg0 = 1.0f / (1.0f + expf(-gf0.x));
+            const float sg1 = 1.0f / (1.0f + expf(-gf0.y));
+            const float sg2 = 1.0f / (1.0f + expf(-gf1.x));
+            const float sg3 = 1.0f / (1.0f + expf(-gf1.y));
+            uint2 ov;
+            ov.x = mg_pack_bf16x2((go.x * inv_l) * sg0, (go.y * inv_l) * sg1);
+            ov.y = mg_pack_bf16x2((go.z * inv_l) * sg2, (go.w * inv_l) * sg3);
+            *reinterpret_cast<uint2*>(out + q_off) = ov;
+        }
+    }
+}
+
 void launch_mg_attn_gated(
     const __nv_bfloat16* q,
     const __nv_bfloat16* gate,
@@ -8033,7 +8408,13 @@ void launch_mg_attn_gated(
         if (t1_attn_fast > 0) {
             const int num_splits = muse_glimmer_gqa_splitk_t1_num_splits(
                 Hkv, start_pos_fallback, sliding_window, d_start_pos != nullptr, true, splitk->max_splits, t1_attn_fast);
-            if (muse_glimmer_t1_attn_use_q2(1, Hq, Hkv, HD, t1_attn_fast)) {
+            if (muse_glimmer_t1_attn_use_tc(1, Hq, Hkv, HD, kv_cap, t1_attn_fast)) {
+                dim3 grid(1, Hkv, num_splits);
+                mg_attn_gated_gqa16_splitk_tc_kernel<false><<<grid, dim3(128), 0, stream>>>(
+                    q, gate, k_cache, v_cache, nullptr, nullptr, out,
+                    splitk->m, splitk->l, splitk->o,
+                    d_start_pos, start_pos_fallback, 1, Hq, Hkv, kv_cap, sliding_window, num_splits);
+            } else if (muse_glimmer_t1_attn_use_q2(1, Hq, Hkv, HD, t1_attn_fast)) {
                 dim3 grid(Hkv * 2, num_splits, 1);
                 mg_attn_gated_gqa_splitk_t1_q2_kernel<<<grid, dim3(128), 0, stream>>>(
                     q, gate, k_cache, v_cache, out,
@@ -8195,29 +8576,37 @@ void launch_mg_attn_gated_batch(
     int sliding_window,
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk,
-    bool batch_attn_fast,
+    int batch_attn_fast,
     int sm_count) {
     if (B <= 0) return;
     const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
                               splitk->max_rows >= B && splitk->max_Hq >= Hq && splitk->max_splits >= 1);
     if (has_scratch && muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD)) {
         const int num_splits = muse_glimmer_gqa_splitk_num_splits(
-            B, Hkv, 0, sliding_window, true, true, splitk->max_splits, batch_attn_fast, sm_count);
-        const int g = Hq / Hkv;
-        dim3 grid(Hkv, num_splits, B);
-        auto launch_gqa = [&](auto hpw_tag) {
-            constexpr int HPW = decltype(hpw_tag)::value;
-            mg_attn_gated_gqa_splitk_kernel<HPW, true><<<grid, dim3(128), 0, stream>>>(
+            B, Hkv, 0, sliding_window, true, true, splitk->max_splits, batch_attn_fast > 0, sm_count);
+        if (batch_attn_fast >= 2 && muse_glimmer_gqa16_splitk_tc_eligible(Hq, Hkv, HD, kv_cap)) {
+            dim3 grid(B, Hkv, num_splits);
+            mg_attn_gated_gqa16_splitk_tc_kernel<true><<<grid, dim3(128), 0, stream>>>(
                 q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
                 splitk->m, splitk->l, splitk->o,
                 d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits);
-        };
-        if (g == 16) {
-            launch_gqa(std::integral_constant<int, 4>{});
-        } else if (g == 8) {
-            launch_gqa(std::integral_constant<int, 2>{});
         } else {
-            launch_gqa(std::integral_constant<int, 1>{});
+            const int g = Hq / Hkv;
+            dim3 grid(Hkv, num_splits, B);
+            auto launch_gqa = [&](auto hpw_tag) {
+                constexpr int HPW = decltype(hpw_tag)::value;
+                mg_attn_gated_gqa_splitk_kernel<HPW, true><<<grid, dim3(128), 0, stream>>>(
+                    q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                    splitk->m, splitk->l, splitk->o,
+                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits);
+            };
+            if (g == 16) {
+                launch_gqa(std::integral_constant<int, 4>{});
+            } else if (g == 8) {
+                launch_gqa(std::integral_constant<int, 2>{});
+            } else {
+                launch_gqa(std::integral_constant<int, 1>{});
+            }
         }
         if (num_splits > 1) {
             mg_attn_gated_splitk_merge_kernel<<<dim3(Hq, B), dim3(128), 0, stream>>>(

@@ -175,7 +175,7 @@ public:
     bool use_gate_up_sk2 = false;
     bool use_ffn_w4a4_tc = false;
     bool use_batch_decode_fast = false;
-    bool use_batch_attn_fast = false;
+    int batch_attn_fast_mode = 0;
     int verify_fast_epilogue_mode = 0;
     bool use_vcap_dense_prior = false;
     int verify_splitk_tc_splits = 0;

@@ -1380,6 +1380,232 @@ void test_c16_batch_fused_swiglu_nvfp4(cudaStream_t st, std::mt19937& rng) {
     printf("[PASS] C16 BATCH FUSED SWIGLU->NVFP4_SWIZ: M={7,8,16} eager & CUDA Graph replay = 0 bit_diff (fp4 + swiz scales + zero-pad)\n");
 }
 
+void test_gqa16_splitk_tc_attn(cudaStream_t st, std::mt19937& rng) {
+    const int Hq = 32, Hkv = 2, HD = 128;
+    const int max_B = 16;
+    const int max_splits = ink::kMgAttnT1FastMaxSplits; // 48
+    ink::MuseGlimmerCudaAttnSplitkScratch sk{};
+    sk.max_rows = max_B;
+    sk.max_Hq = Hq;
+    sk.max_splits = max_splits;
+    const size_t sk_elems = (size_t)sk.max_rows * (size_t)sk.max_Hq * (size_t)sk.max_splits;
+    CHECK_CUDA(cudaMalloc(&sk.m, sk_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&sk.l, sk_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&sk.o, sk_elems * (size_t)HD * sizeof(float)));
+
+    double worst_cos = 1.0;
+    float worst_ma = 0.0f;
+
+    // 1. IS_BATCH=true: B={8, 16}, L_ctx={189, 2048}, SWA+ring-wrap & Full, mixed per-slot positions!
+    {
+        const int kv_cap_full = 2560;
+        const int kv_cap_swa = 2048;
+        const size_t slot_elems_full = (size_t)kv_cap_full * (size_t)Hkv * (size_t)HD;
+
+        std::vector<__nv_bfloat16*> h_k_full(max_B), h_v_full(max_B);
+        for (int b = 0; b < max_B; ++b) {
+            auto hk = rand_bf16(slot_elems_full, rng, 0.45f);
+            auto hv = rand_bf16(slot_elems_full, rng, 0.45f);
+            h_k_full[b] = dev_alloc_copy(hk);
+            h_v_full[b] = dev_alloc_copy(hv);
+        }
+        __nv_bfloat16** d_k_ptrs = dev_alloc_copy(h_k_full);
+        __nv_bfloat16** d_v_ptrs = dev_alloc_copy(h_v_full);
+
+        auto hq = rand_bf16((size_t)max_B * (size_t)Hq * (size_t)HD, rng, 0.45f);
+        auto hg = rand_bf16((size_t)max_B * (size_t)Hq * (size_t)HD, rng, 1.0f);
+        auto* dq = dev_alloc_copy(hq);
+        auto* dg = dev_alloc_copy(hg);
+        __nv_bfloat16 *dout_ref = nullptr, *dout_tc = nullptr, *dout_gr = nullptr;
+        CHECK_CUDA(cudaMalloc(&dout_ref, hq.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&dout_tc, hq.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&dout_gr, hq.size() * sizeof(__nv_bfloat16)));
+
+        int32_t* d_pos = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_pos, (size_t)max_B * sizeof(int32_t)));
+
+        struct BatchCase {
+            int B;
+            int kv_cap;
+            int sw;
+            std::vector<int32_t> positions;
+        };
+        std::vector<BatchCase> cases;
+        for (int B : {8, 16}) {
+            // L_ctx=189 Full (mixed per-slot lengths, exercises empty splits + partial warp tails)
+            {
+                std::vector<int32_t> pos(B);
+                for (int b = 0; b < B; ++b) {
+                    pos[b] = (b == 0) ? 188 : std::max(1, 188 - (b % 7) * 23);
+                }
+                cases.push_back({B, kv_cap_full, 0, pos});
+            }
+            // L_ctx=2048 Full (mixed per-slot lengths up to 2047)
+            {
+                std::vector<int32_t> pos(B);
+                for (int b = 0; b < B; ++b) {
+                    pos[b] = (b == 0) ? 2047 : (2047 - (b % 5) * 197);
+                }
+                cases.push_back({B, kv_cap_full, 0, pos});
+            }
+            // L_ctx=2048 SWA + ring wrap (kv_cap=2048, positions > 2048 so every slot wraps at a distinct offset!)
+            {
+                std::vector<int32_t> pos(B);
+                for (int b = 0; b < B; ++b) {
+                    pos[b] = 2051 + b * 173;
+                }
+                cases.push_back({B, kv_cap_swa, 2048, pos});
+            }
+        }
+
+        for (const auto& c : cases) {
+            CHECK_CUDA(cudaMemcpyAsync(d_pos, c.positions.data(), (size_t)c.B * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            ink::launch_mg_attn_gated_batch(
+                dq, dg, d_k_ptrs, d_v_ptrs, dout_ref, d_pos,
+                c.B, Hq, Hkv, HD, c.kv_cap, c.sw, st, &sk, 0, 188);
+            ink::launch_mg_attn_gated_batch(
+                dq, dg, d_k_ptrs, d_v_ptrs, dout_tc, d_pos,
+                c.B, Hq, Hkv, HD, c.kv_cap, c.sw, st, &sk, 2, 188);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            const size_t n_elems = (size_t)c.B * (size_t)Hq * (size_t)HD;
+            std::vector<__nv_bfloat16> h_ref(n_elems), h_tc(n_elems);
+            CHECK_CUDA(cudaMemcpy(h_ref.data(), dout_ref, n_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_tc.data(), dout_tc, n_elems * 2, cudaMemcpyDeviceToHost));
+            float ma = 0.0f;
+            const double cos = bf16_cosine_sim(h_ref, h_tc, &ma);
+            worst_cos = std::min(worst_cos, cos);
+            worst_ma = std::max(worst_ma, ma);
+            REQUIRE(cos > 0.99999 && ma < 0.002f);
+        }
+
+        // Batch CUDA Graph capture & replay with B=16 across two distinct d_positions vectors (SWA ring wrap)
+        {
+            const int B = 16;
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            ink::launch_mg_attn_gated_batch(
+                dq, dg, d_k_ptrs, d_v_ptrs, dout_gr, d_pos,
+                B, Hq, Hkv, HD, kv_cap_swa, 2048, st, &sk, 2, 188);
+            CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+            REQUIRE(graph != nullptr);
+            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+
+            for (int phase = 0; phase < 2; ++phase) {
+                std::vector<int32_t> pos(B);
+                for (int b = 0; b < B; ++b) {
+                    pos[b] = (phase == 0) ? (189 + b * 11) : (2117 + b * 131);
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_pos, pos.data(), (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                ink::launch_mg_attn_gated_batch(
+                    dq, dg, d_k_ptrs, d_v_ptrs, dout_tc, d_pos,
+                    B, Hq, Hkv, HD, kv_cap_swa, 2048, st, &sk, 2, 188);
+                CHECK_CUDA(cudaGraphLaunch(exec, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                const size_t n_elems = (size_t)B * (size_t)Hq * (size_t)HD;
+                std::vector<__nv_bfloat16> h_eager(n_elems), h_gr(n_elems);
+                CHECK_CUDA(cudaMemcpy(h_eager.data(), dout_tc, n_elems * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gr.data(), dout_gr, n_elems * 2, cudaMemcpyDeviceToHost));
+                REQUIRE(count_bf16_bit_diffs(h_eager, h_gr) == 0);
+            }
+            CHECK_CUDA(cudaGraphExecDestroy(exec));
+        }
+
+        for (int b = 0; b < max_B; ++b) {
+            cudaFree(h_k_full[b]);
+            cudaFree(h_v_full[b]);
+        }
+        cudaFree(d_k_ptrs); cudaFree(d_v_ptrs);
+        cudaFree(dq); cudaFree(dg);
+        cudaFree(dout_ref); cudaFree(dout_tc); cudaFree(dout_gr);
+        cudaFree(d_pos);
+    }
+
+    // 2. IS_BATCH=false (B=1 C1 no-spec): L_ctx={512, 2048, 4096}, SWA+ring-wrap & Full, d_pos_dev CUDA Graph replay (0 bit_diff)!
+    {
+        const int kv_cap_full = 4096;
+        const int kv_cap_swa = 2048;
+        const size_t kv_elems = (size_t)kv_cap_full * (size_t)Hkv * (size_t)HD;
+        auto hk = rand_bf16(kv_elems, rng, 0.45f);
+        auto hv = rand_bf16(kv_elems, rng, 0.45f);
+        auto hq = rand_bf16((size_t)Hq * (size_t)HD, rng, 0.45f);
+        auto hg = rand_bf16((size_t)Hq * (size_t)HD, rng, 1.0f);
+        auto* dkc = dev_alloc_copy(hk);
+        auto* dvc = dev_alloc_copy(hv);
+        auto* dq = dev_alloc_copy(hq);
+        auto* dg = dev_alloc_copy(hg);
+        __nv_bfloat16 *dout_ref = nullptr, *dout_tc = nullptr, *dout_gr = nullptr;
+        CHECK_CUDA(cudaMalloc(&dout_ref, hq.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&dout_tc, hq.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&dout_gr, hq.size() * sizeof(__nv_bfloat16)));
+        int32_t* d_pos_dev = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_pos_dev, sizeof(int32_t)));
+
+        // Also verify num_splits == 1 direct gated epilogue path (d_pos_dev == nullptr, pos = 255 -> eff_k=256 < 512 -> S=1)
+        {
+            ink::launch_mg_attn_gated(dq, dg, dkc, dvc, dout_ref, nullptr, 255, 1, Hq, Hkv, HD, kv_cap_full, 0, st, &sk, 0);
+            ink::launch_mg_attn_gated(dq, dg, dkc, dvc, dout_tc, nullptr, 255, 1, Hq, Hkv, HD, kv_cap_full, 0, st, &sk, 4);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> h_ref(hq.size()), h_tc(hq.size());
+            CHECK_CUDA(cudaMemcpy(h_ref.data(), dout_ref, hq.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_tc.data(), dout_tc, hq.size() * 2, cudaMemcpyDeviceToHost));
+            float ma = 0.0f;
+            const double cos = bf16_cosine_sim(h_ref, h_tc, &ma);
+            worst_cos = std::min(worst_cos, cos);
+            worst_ma = std::max(worst_ma, ma);
+            REQUIRE(cos > 0.99999 && ma < 0.002f);
+        }
+
+        // Capture ONCE per layer type (Full & SWA), replay dynamically across L_ctx={512, 2048, 4096} via d_pos_dev!
+        for (int sw : {0, 2048}) {
+            const int kv_cap = (sw > 0) ? kv_cap_swa : kv_cap_full;
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout_gr, d_pos_dev, 0, 1, Hq, Hkv, HD, kv_cap, sw, st, &sk, 4);
+            CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+            REQUIRE(graph != nullptr);
+            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+
+            for (int L_ctx : {512, 2048, 4096}) {
+                const int32_t pos = L_ctx - 1; // pos=4095 wraps kv_cap_swa=2048!
+                CHECK_CUDA(cudaMemcpyAsync(d_pos_dev, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                ink::launch_mg_attn_gated(
+                    dq, dg, dkc, dvc, dout_ref, d_pos_dev, pos, 1, Hq, Hkv, HD, kv_cap, sw, st, &sk, 0);
+                ink::launch_mg_attn_gated(
+                    dq, dg, dkc, dvc, dout_tc, d_pos_dev, pos, 1, Hq, Hkv, HD, kv_cap, sw, st, &sk, 4);
+                CHECK_CUDA(cudaGraphLaunch(exec, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                std::vector<__nv_bfloat16> h_ref(hq.size()), h_tc(hq.size()), h_gr(hq.size());
+                CHECK_CUDA(cudaMemcpy(h_ref.data(), dout_ref, hq.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_tc.data(), dout_tc, hq.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gr.data(), dout_gr, hq.size() * 2, cudaMemcpyDeviceToHost));
+                float ma = 0.0f;
+                const double cos = bf16_cosine_sim(h_ref, h_tc, &ma);
+                worst_cos = std::min(worst_cos, cos);
+                worst_ma = std::max(worst_ma, ma);
+                REQUIRE(cos > 0.99999 && ma < 0.002f);
+                REQUIRE(count_bf16_bit_diffs(h_tc, h_gr) == 0);
+            }
+            CHECK_CUDA(cudaGraphExecDestroy(exec));
+        }
+
+        cudaFree(dkc); cudaFree(dvc); cudaFree(dq); cudaFree(dg);
+        cudaFree(dout_ref); cudaFree(dout_tc); cudaFree(dout_gr); cudaFree(d_pos_dev);
+    }
+
+    cudaFree(sk.m); cudaFree(sk.l); cudaFree(sk.o);
+    printf("[PASS] GQA16_SPLITK_TC_ATTN (BATCH B={8,16} L={189,2048} + T1 B=1 L={256,512,2048,4096} SWA+wrap & Full): "
+           "worst_cos=%.7f (>0.99999), worst_max_abs=%.6f (<0.002), CUDA Graph replay=0 bit_diff\n",
+           worst_cos, worst_ma);
+}
+
 } // namespace
 
 int main() {
@@ -1396,8 +1622,9 @@ int main() {
     test_w4c_ffn_w4a4_tc_multiwarp(st, rng);
     test_w3c_fast_epilogue(st, rng);
     test_c16_batch_fused_swiglu_nvfp4(st, rng);
+    test_gqa16_splitk_tc_attn(st, rng);
 
     CHECK_CUDA(cudaStreamDestroy(st));
-    printf("ALL C1 WAVE 4 + C16 BATCH V1 CUDA VERIFY TESTS PASSED!\n");
+    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN CUDA VERIFY TESTS PASSED!\n");
     return 0;
 }

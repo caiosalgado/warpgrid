@@ -560,8 +560,26 @@ inline bool muse_glimmer_parse_batch_decode_fast(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
+inline int muse_glimmer_parse_batch_attn_fast_mode(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 0;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 0;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 0;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0' || v <= 0) return 0;
+    return (v >= 2) ? 2 : 1;
+}
+
 inline bool muse_glimmer_parse_batch_attn_fast(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_batch_attn_fast_mode(env_val) > 0;
+}
+
+inline constexpr bool muse_glimmer_gqa16_splitk_tc_eligible(
+    int Hq, int Hkv, int HD, int kv_cap) {
+    return HD == 128 && kv_cap > 0 && Hkv > 0 && Hq == Hkv * 16;
 }
 
 inline int muse_glimmer_parse_verify_fast_epilogue_mode(const char* env_val) {
@@ -667,7 +685,7 @@ static constexpr int kMgT1ArgmaxSplits = 128;
 static constexpr int kMgVerifyArgmaxSplits = 12;
 
 struct MuseGlimmerT1ExactConfig {
-    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group + SWA S<=32, 3=2-Q-group + SWA/Full S<=48
+    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group + SWA S<=32, 3=2-Q-group + SWA/Full S<=48, 4=BF16 TC GQA-16 S<=48
     int gemv_fast = 0;       // 0=OFF, 1=wave-matched T=1 NVFP4 GEMVs (0 bit_diff)
     bool argmax_par = false; // false=OFF, true=2-stage Split-V argmax + pinned H2D/D2H (0 bit_diff)
 
@@ -686,7 +704,7 @@ inline constexpr int muse_glimmer_t1_resolve_mode(int specific_val, int master_v
 inline constexpr MuseGlimmerT1ExactConfig muse_glimmer_t1_exact_resolve(
     int master_val, int attn_val, int gemv_val, int argmax_val) {
     MuseGlimmerT1ExactConfig c{};
-    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 3);
+    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 4);
     c.gemv_fast = muse_glimmer_t1_resolve_mode(gemv_val, master_val, 1);
     c.argmax_par = (muse_glimmer_t1_resolve_mode(argmax_val, master_val, 1) != 0);
     return c;
@@ -726,8 +744,14 @@ inline MuseGlimmerT1ExactConfig muse_glimmer_t1_exact_from_env() {
 
 inline constexpr bool muse_glimmer_t1_attn_use_q2(
     int T, int Hq, int Hkv, int HD, int attn_fast_mode) {
-    return attn_fast_mode > 0 && T == 1 && HD == 128 &&
+    return attn_fast_mode >= 1 && attn_fast_mode <= 3 && T == 1 && HD == 128 &&
            Hkv > 0 && Hq > 0 && (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
+}
+
+inline constexpr bool muse_glimmer_t1_attn_use_tc(
+    int T, int Hq, int Hkv, int HD, int kv_cap, int attn_fast_mode) {
+    return attn_fast_mode >= 4 && T == 1 &&
+           muse_glimmer_gqa16_splitk_tc_eligible(Hq, Hkv, HD, kv_cap);
 }
 
 inline constexpr int muse_glimmer_gqa_splitk_t1_num_splits(
