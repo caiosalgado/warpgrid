@@ -630,6 +630,47 @@ void test_t1_exact_and_verify_argmax(cudaStream_t st, std::mt19937& rng) {
     REQUIRE(cos_swa3 > 0.99999 && ma_swa3 < 2e-2f);
     REQUIRE(cos_full3 > 0.99999 && ma_full3 < 2e-2f);
 
+    // T=1 ATTN_FAST=5 (Q16 1-warp/head + sh_fac merge, S=8/32 -> 0 bit_diff vs 0 & 1)
+    // and ATTN_FAST=6 (Q16 1-warp/head + sh_fac merge, S=48 -> 0 bit_diff vs 3)
+    // Tested across short (num_splits=1), SWA, SWA ring wrap (pos > kv_cap), and Full, eager & d_positions.
+    __nv_bfloat16 *do_q16_ref = nullptr, *do_q16_test = nullptr;
+    CHECK_CUDA(cudaMalloc(&do_q16_ref, hq.size() * 2));
+    CHECK_CUDA(cudaMalloc(&do_q16_test, hq.size() * 2));
+    std::vector<__nv_bfloat16> hq16_ref(hq.size()), hq16_test(hq.size());
+    struct Q16Case { int pos; int swa; bool use_dev_pos; };
+    const Q16Case q16_cases[] = {
+        {5, 2048, true},     // tiny pos with many empty splits (graph S=8 / S=48)
+        {127, 2048, false},  // num_splits == 1 direct epilogue
+        {1500, 2048, false}, // SWA eager
+        {1500, 2048, true},  // SWA graph (S=8 / S=48)
+        {3100, 2048, true},  // SWA ring wrap (pos >= kv_cap=2048)
+        {2047, 0, false},    // Full eager
+        {2047, 0, true},     // Full graph (S=32 / S=48)
+    };
+    // Poison sk.o with NaN so any unguarded read from an empty split immediately fails.
+    CHECK_CUDA(cudaMemsetAsync(sk.o, 0xFF, ml_elems * HD * sizeof(float), st));
+    for (const auto& tc : q16_cases) {
+        CHECK_CUDA(cudaMemcpyAsync(d_pos_t1, &tc.pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        const int32_t* dp = tc.use_dev_pos ? d_pos_t1 : nullptr;
+        // Mode 5 vs Mode 0 (0 bit_diff)
+        ink::launch_mg_attn_gated(dq, dg, dkc, dvc, do_q16_ref, dp, tc.pos, 1, Hq, Hkv, HD, kv_cap, tc.swa, st, &sk, 0);
+        ink::launch_mg_attn_gated(dq, dg, dkc, dvc, do_q16_test, dp, tc.pos, 1, Hq, Hkv, HD, kv_cap, tc.swa, st, &sk, 5);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        CHECK_CUDA(cudaMemcpy(hq16_ref.data(), do_q16_ref, hq16_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hq16_test.data(), do_q16_test, hq16_test.size() * 2, cudaMemcpyDeviceToHost));
+        REQUIRE(count_bf16_bit_diffs(hq16_ref, hq16_test) == 0);
+
+        // Mode 6 vs Mode 3 (0 bit_diff)
+        ink::launch_mg_attn_gated(dq, dg, dkc, dvc, do_q16_ref, dp, tc.pos, 1, Hq, Hkv, HD, kv_cap, tc.swa, st, &sk, 3);
+        ink::launch_mg_attn_gated(dq, dg, dkc, dvc, do_q16_test, dp, tc.pos, 1, Hq, Hkv, HD, kv_cap, tc.swa, st, &sk, 6);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        CHECK_CUDA(cudaMemcpy(hq16_ref.data(), do_q16_ref, hq16_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hq16_test.data(), do_q16_test, hq16_test.size() * 2, cudaMemcpyDeviceToHost));
+        REQUIRE(count_bf16_bit_diffs(hq16_ref, hq16_test) == 0);
+    }
+    cudaFree(do_q16_ref);
+    cudaFree(do_q16_test);
+
     // T=1 ARGMAX_PAR + Verify B=16 ARGMAX_PAR
     const int B = 16;
     std::uniform_real_distribution<float> ldist(-10.0f, 10.0f);
@@ -665,8 +706,9 @@ void test_t1_exact_and_verify_argmax(cudaStream_t st, std::mt19937& rng) {
     CHECK_CUDA(cudaMemcpy(hb1.data(), did1, B * 4, cudaMemcpyDeviceToHost));
     REQUIRE(hb0 == hb1);
     for (int b = 0; b < B; ++b) REQUIRE(hb1[b] == 1000 + b * 7);
-    printf("[PASS] T1_EXACT + VERIFY_ARGMAX_PAR + W4D T1_ATTN_FAST=3: GEMV_FAST(lin/gu/qkvg/lm_head)=0 bit_diff, "
+    printf("[PASS] T1_EXACT + VERIFY_ARGMAX_PAR + W4D T1_ATTN_FAST=3 + Q16 ATTN_FAST=5/6: GEMV_FAST(lin/gu/qkvg/lm_head)=0 bit_diff, "
            "ATTN_FAST=1 0 bit_diff, ATTN_FAST=2 cos=%.7f, ATTN_FAST=3 S=48 SWA/Full cos=%.7f/%.7f, "
+           "ATTN_FAST=5(Q16 S=8/32 vs 0)=0 bit_diff, ATTN_FAST=6(Q16 S=48 vs 3)=0 bit_diff, "
            "T1/Verify ARGMAX_PAR=0 bit_diff\n", cos_swa, cos_swa3, cos_full3);
 
     cudaFree(dx); cudaFree(dwg_f); cudaFree(dwg_s); cudaFree(dwu_f); cudaFree(dwu_s);

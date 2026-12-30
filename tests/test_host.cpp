@@ -49054,24 +49054,47 @@ int main(int argc, char** argv) {
         EXPECT_EQ(t1_tc.attn_fast, 4);
         EXPECT_EQ(t1_tc.gemv_fast, 0);
         EXPECT_TRUE(!t1_tc.argmax_par);
-        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 4);
+        const auto t1_q16_exact = ink::muse_glimmer_t1_exact_resolve(0, 5, -1, -1);
+        EXPECT_EQ(t1_q16_exact.attn_fast, 5);
+        EXPECT_EQ(t1_q16_exact.gemv_fast, 0);
+        EXPECT_TRUE(!t1_q16_exact.argmax_par);
+        const auto t1_q16_s48 = ink::muse_glimmer_t1_exact_resolve(0, 6, -1, -1);
+        EXPECT_EQ(t1_q16_s48.attn_fast, 6);
+        EXPECT_EQ(t1_q16_s48.gemv_fast, 0);
+        EXPECT_TRUE(!t1_q16_s48.argmax_par);
+        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 6);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(0), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(1), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(2), 32);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(3), 48);
         EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(4), 48);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(5), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(6), 48);
 
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 1));
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 3));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 0));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 6));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(2, 32, 2, 128, 1));
         EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 4));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 3));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 6));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 0));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(2, 32, 2, 128, 2048, 4));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 4, 128, 2048, 4));
         EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 0, 4));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 6));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(2, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 4, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 0, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 64, 2048, 6));
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 2), 32);
         EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 1), 8);
         // W4D T1_ATTN_FAST=3 & TC T1_ATTN_FAST=4: S=48 for both SWA and Full layers
@@ -50189,6 +50212,119 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+    });
+    run_test("muse_glimmer_t1_q16_exact_attn_policies_and_ieee_oracle", []() {
+        // Mode 5 (Q16 bit-exact) MUST match Mode 0/1 split schedule across SWA, Full, eager, and Graph.
+        for (int pos : {0, 127, 511, 1023, 2047, 4095, 8191}) {
+            for (int swa : {0, 2048}) {
+                for (bool dev_pos : {false, true}) {
+                    const int s0 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 0);
+                    const int s1 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 1);
+                    const int s5 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 5);
+                    EXPECT_EQ(s5, s0);
+                    EXPECT_EQ(s5, s1);
+
+                    // Mode 6 (Q16 S=48) MUST match Mode 3 split schedule across all configs.
+                    const int s3 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 48, 3);
+                    const int s6 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 48, 6);
+                    EXPECT_EQ(s6, s3);
+                }
+            }
+        }
+        // Verify Graph (has_device_pos=true) exact split counts:
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 5), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 32, 5), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 6), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 6), 48);
+
+        // Verify bit-for-bit IEEE-754 equivalence of the 1-expf / zero-rescale online softmax step
+        // against the original 2-expf formulation (including ties, monotonic spikes, zeros, -0.0f).
+        auto f32_bits = [](float x) -> uint32_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        std::mt19937 rng(20261230u);
+        std::uniform_real_distribution<float> ddist(-12.0f, 12.0f);
+        std::uniform_real_distribution<float> vdist(-2.0f, 2.0f);
+        for (int trial = 0; trial < 16; ++trial) {
+            float m_ref = -std::numeric_limits<float>::max(), l_ref = 0.0f, o_ref = 0.0f;
+            float m_opt = -std::numeric_limits<float>::max(), l_opt = 0.0f, o_opt = 0.0f;
+            for (int t = 0; t < 512; ++t) {
+                float dot = (trial == 0) ? (float)t * 0.05f
+                          : (trial == 1) ? 3.5f
+                          : (trial == 2 && t == 0) ? -0.0f
+                          : ddist(rng);
+                float v = (trial == 2 && t == 0) ? -0.0f : vdist(rng);
+                // Original 2-expf reference
+                const float m_new = std::fmax(m_ref, dot);
+                const float a_ref = (l_ref > 0.0f) ? std::exp(m_ref - m_new) : 0.0f;
+                const float p_ref = std::exp(dot - m_new);
+                l_ref = l_ref * a_ref + p_ref;
+                o_ref = std::fma(p_ref, v, o_ref * a_ref);
+                m_ref = m_new;
+
+                // Optimized 1-expf / zero-rescale path
+                if (l_opt > 0.0f && dot <= m_opt && std::isfinite(m_opt)) {
+                    const float p = std::exp(dot - m_opt);
+                    l_opt = l_opt + p;
+                    o_opt = std::fma(p, v, o_opt);
+                } else if (l_opt > 0.0f && dot > m_opt && std::isfinite(dot)) {
+                    const float alpha = std::exp(m_opt - dot);
+                    l_opt = l_opt * alpha + 1.0f;
+                    o_opt = std::fma(1.0f, v, o_opt * alpha);
+                    m_opt = dot;
+                } else {
+                    const float mn = std::fmax(m_opt, dot);
+                    const float al = (l_opt > 0.0f) ? std::exp(m_opt - mn) : 0.0f;
+                    const float p = std::exp(dot - mn);
+                    l_opt = l_opt * al + p;
+                    o_opt = std::fma(p, v, o_opt * al);
+                    m_opt = mn;
+                }
+                EXPECT_EQ(f32_bits(m_ref), f32_bits(m_opt));
+                EXPECT_EQ(f32_bits(l_ref), f32_bits(l_opt));
+                EXPECT_EQ(f32_bits(o_ref), f32_bits(o_opt));
+            }
+        }
+        // Non-finite dot values (NaN, +Inf, -Inf) must fall through cleanly and match reference.
+        for (float bad_dot : {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()}) {
+            float m_r = 1.25f, l_r = 2.0f, o_r = 0.5f;
+            float m_o = 1.25f, l_o = 2.0f, o_o = 0.5f;
+            const float v = 0.75f;
+            const float mn_r = std::fmax(m_r, bad_dot);
+            const float al_r = std::exp(m_r - mn_r);
+            const float p_r = std::exp(bad_dot - mn_r);
+            l_r = l_r * al_r + p_r;
+            o_r = std::fma(p_r, v, o_r * al_r);
+            m_r = mn_r;
+
+            if (l_o > 0.0f && bad_dot <= m_o && std::isfinite(m_o)) {
+                const float p = std::exp(bad_dot - m_o);
+                l_o = l_o + p;
+                o_o = std::fma(p, v, o_o);
+            } else if (l_o > 0.0f && bad_dot > m_o && std::isfinite(bad_dot)) {
+                const float al = std::exp(m_o - bad_dot);
+                l_o = l_o * al + 1.0f;
+                o_o = std::fma(1.0f, v, o_o * al);
+                m_o = bad_dot;
+            } else {
+                const float mn = std::fmax(m_o, bad_dot);
+                const float al = (l_o > 0.0f) ? std::exp(m_o - mn) : 0.0f;
+                const float p = std::exp(bad_dot - mn);
+                l_o = l_o * al + p;
+                o_o = std::fma(p, v, o_o * al);
+                m_o = mn;
+            }
+            EXPECT_EQ(std::isnan(m_r), std::isnan(m_o));
+            EXPECT_EQ(std::isnan(l_r), std::isnan(l_o));
+            EXPECT_EQ(std::isnan(o_r), std::isnan(o_o));
+            if (!std::isnan(m_r)) EXPECT_EQ(f32_bits(m_r), f32_bits(m_o));
+            if (!std::isnan(l_r)) EXPECT_EQ(f32_bits(l_r), f32_bits(l_o));
+            if (!std::isnan(o_r)) EXPECT_EQ(f32_bits(o_r), f32_bits(o_o));
         }
     });
     if (g_matched == 0) {

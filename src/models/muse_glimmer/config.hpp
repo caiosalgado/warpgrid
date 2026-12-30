@@ -743,7 +743,7 @@ static constexpr int kMgT1ArgmaxSplits = 128;
 static constexpr int kMgVerifyArgmaxSplits = 12;
 
 struct MuseGlimmerT1ExactConfig {
-    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group + SWA S<=32, 3=2-Q-group + SWA/Full S<=48, 4=BF16 TC GQA-16 S<=48
+    int attn_fast = 0;       // 0=OFF, 1=2-Q-group HPW=2 (0 bit_diff), 2=2-Q-group + SWA S<=32, 3=2-Q-group + SWA/Full S<=48, 4=BF16 TC GQA-16 S<=48, 5=Q16 1-warp/head + sh_fac merge (S=8/32, 0 bit_diff vs 0/1), 6=Q16 1-warp/head + sh_fac merge (S<=48, 0 bit_diff vs 3)
     int gemv_fast = 0;       // 0=OFF, 1=wave-matched T=1 NVFP4 GEMVs (0 bit_diff)
     bool argmax_par = false; // false=OFF, true=2-stage Split-V argmax + pinned H2D/D2H (0 bit_diff)
 
@@ -762,14 +762,16 @@ inline constexpr int muse_glimmer_t1_resolve_mode(int specific_val, int master_v
 inline constexpr MuseGlimmerT1ExactConfig muse_glimmer_t1_exact_resolve(
     int master_val, int attn_val, int gemv_val, int argmax_val) {
     MuseGlimmerT1ExactConfig c{};
-    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 4);
+    c.attn_fast = muse_glimmer_t1_resolve_mode(attn_val, master_val, 6);
     c.gemv_fast = muse_glimmer_t1_resolve_mode(gemv_val, master_val, 1);
     c.argmax_par = (muse_glimmer_t1_resolve_mode(argmax_val, master_val, 1) != 0);
     return c;
 }
 
 inline constexpr int muse_glimmer_cuda_attn_splitk_max_splits(int t1_attn_fast_mode) {
-    return (t1_attn_fast_mode >= 3) ? kMgAttnT1FastMaxSplits : kMgAttnMaxSplits;
+    return (t1_attn_fast_mode == 3 || t1_attn_fast_mode == 4 || t1_attn_fast_mode >= 6)
+               ? kMgAttnT1FastMaxSplits
+               : kMgAttnMaxSplits;
 }
 
 inline int muse_glimmer_parse_opt_int_str(const char* ev) {
@@ -808,14 +810,21 @@ inline constexpr bool muse_glimmer_t1_attn_use_q2(
 
 inline constexpr bool muse_glimmer_t1_attn_use_tc(
     int T, int Hq, int Hkv, int HD, int kv_cap, int attn_fast_mode) {
-    return attn_fast_mode >= 4 && T == 1 &&
+    return attn_fast_mode == 4 && T == 1 &&
            muse_glimmer_gqa16_splitk_tc_eligible(Hq, Hkv, HD, kv_cap);
+}
+
+inline constexpr bool muse_glimmer_t1_attn_use_q16(
+    int T, int Hq, int Hkv, int HD, int kv_cap, int attn_fast_mode) {
+    return (attn_fast_mode == 5 || attn_fast_mode == 6) && T == 1 && HD == 128 &&
+           kv_cap > 0 && Hkv > 0 && Hq > 0 && (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
 }
 
 inline constexpr int muse_glimmer_gqa_splitk_t1_num_splits(
     int Hkv, int pos_hint, int sliding_window,
     bool has_device_pos, bool has_scratch, int max_splits, int attn_fast_mode) {
-    if (attn_fast_mode >= 3 && has_scratch && Hkv > 0 && max_splits > 1) {
+    if ((attn_fast_mode == 3 || attn_fast_mode == 4 || attn_fast_mode >= 6) &&
+        has_scratch && Hkv > 0 && max_splits > 1) {
         const int cap = (max_splits < kMgAttnT1FastMaxSplits) ? max_splits : kMgAttnT1FastMaxSplits;
         if (!has_device_pos) {
             const int eff_k = (sliding_window > 0 && pos_hint + 1 > sliding_window)
@@ -829,7 +838,7 @@ inline constexpr int muse_glimmer_gqa_splitk_t1_num_splits(
         }
         return cap;
     }
-    if (attn_fast_mode >= 2 && sliding_window > 0 && has_scratch && Hkv > 0 && max_splits > 1) {
+    if (attn_fast_mode == 2 && sliding_window > 0 && has_scratch && Hkv > 0 && max_splits > 1) {
         const int cap = (max_splits < kMgAttnMaxSplits) ? max_splits : kMgAttnMaxSplits;
         if (!has_device_pos) {
             const int eff_k = (pos_hint + 1 < sliding_window) ? (pos_hint + 1) : sliding_window;
