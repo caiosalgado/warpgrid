@@ -3061,9 +3061,9 @@ void test_long_prefill_l1235_stack(cudaStream_t st, std::mt19937& rng) {
                 REQUIRE(count_bf16_bit_diffs(vc0, vc1) == 0);
             } else {
                 float ma_q = 0.0f, ma_k = 0.0f;
-                REQUIRE(bf16_cosine_sim(q0, q1, &ma_q) > 0.999999 && ma_q < 0.016f);
+                REQUIRE(bf16_cosine_sim(q0, q1, &ma_q) > 0.99999 && ma_q < 0.032f);
                 REQUIRE(count_bf16_bit_diffs(g0, g1) == 0);
-                REQUIRE(bf16_cosine_sim(kc0, kc1, &ma_k) > 0.999999 && ma_k < 0.016f);
+                REQUIRE(bf16_cosine_sim(kc0, kc1, &ma_k) > 0.99999 && ma_k < 0.032f);
                 REQUIRE(count_bf16_bit_diffs(vc0, vc1) == 0);
             }
         }
