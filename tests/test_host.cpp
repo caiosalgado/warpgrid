@@ -50337,15 +50337,36 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("2"), 2);
         EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("3"), 3);
         EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("4"), 4);
-        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("9"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("5"), 5);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("6"), 6);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("7"), 7);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("9"), 7);
         EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("2"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("3"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("4"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("5"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("6"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("7"));
+
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(nullptr));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_w4a4_act_scale("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale("1"));
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(false, 0.01f, 64.0f), 1.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 64.0f), 64.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 16.0f), 16.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0625f, 64.0f), 16.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 1e-6f, 64.0f), 1024.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 1000.0f, 64.0f), 0.015625f);
 
         EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4096));
         EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(3, true, 16, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(4, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(5, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(6, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(7, true, 8, 6656, 4096));
         EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(1, true, 8, 6656, 4096));
         EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, false, 8, 6656, 4096));
         EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 1, 6656, 4096));
@@ -50354,12 +50375,19 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4000));
 
         EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(4, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(5, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(6, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(7, true, 8, 6656, 4096, 256));
         EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(2, true, 8, 6656, 4096, 256));
         EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, false, 8, 6656, 4096, 256));
         EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 1, 6656, 4096, 256));
         EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6600, 4096, 256));
 
         EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(5, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(6, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(7, true, 8, 131072, 6656));
         EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(3, true, 8, 131072, 6656));
         EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, false, 8, 131072, 6656));
         EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 1, 131072, 6656));

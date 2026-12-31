@@ -39,6 +39,7 @@ struct MuseGlimmerNvfp4Weight {
     int N_pad = 0;
     int K = 0;
     float global_scale = 1.0f;
+    float input_scale = 0.0f;
     __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model unless resident_borrowed
     bool resident_borrowed = false;
     bool nvfp4_borrowed = false;        // when true, fp4/sc/sc_swiz alias an owning fused buffer
@@ -205,6 +206,8 @@ public:
     bool use_gate_up_sk2 = false;
     int ffn_w4a4_tc_mode = 0;
     bool use_ffn_w4a4_tc = false;
+    bool use_w4a4_act_scale = true;
+    int w4a4_input_scale_count_ = 0;
     int batch_decode_fast_mode = 0;
     int batch_attn_fast_mode = 0;
     int verify_fast_epilogue_mode = 0;

@@ -1116,6 +1116,7 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
             REQUIRE(hs0 == hs1);
 
             // Also verify non-splitk launch_mg_post_norm_res_pre_norm inline NVFP4 quant with nullptr next_norm_out
+            // AND verify two-level act_pre_scale=64.0f bit-exact parity (fused vs standalone) + small-act precision!
             CHECK_CUDA(cudaMemcpy(d_res_fus, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
             CHECK_CUDA(cudaMemsetAsync(d_fp4_fus, 0, hf1.size(), st));
             CHECK_CUDA(cudaMemsetAsync(d_sc_fus, 0, hs1.size(), st));
@@ -1127,6 +1128,51 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
             CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
             REQUIRE(hf0 == hf1);
             REQUIRE(hs0 == hs1);
+
+            // Two-level act_pre_scale=64.0f bit-exact parity: fused post_norm_res_pre_norm_splitk vs standalone quant
+            constexpr float kAlpha = 64.0f;
+            CHECK_CUDA(cudaMemcpy(d_res_fus, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+            ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_nr_ref, d_fp4_ref, d_sc_ref, M, N_al, st, kAlpha);
+            ink::launch_mg_post_norm_res_pre_norm_splitk(
+                d_sk_buf, unred_sk, gsd, d_pw, d_res_fus, d_nw, nullptr, M, N_al, 1e-8f, 1e-5f, true, st,
+                nullptr, nullptr, d_fp4_fus, d_sc_fus, kAlpha);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(hf0.data(), d_fp4_ref, hf0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs0.data(), d_sc_ref, hs0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
+            REQUIRE(hf0 == hf1);
+            REQUIRE(hs0 == hs1);
+
+            // Verify small-magnitude gated-attention activation (0.015 scale -> E4M3 subnormal at alpha=1.0)
+            // recovers >0.992 cosine under alpha=64.0f with global_scale/alpha epilogue!
+            {
+                auto h_small = rand_bf16((size_t)M * I, rng, 0.015f);
+                auto ref_small = cpu_nvfp4_gemm_f32(h_small, wal_f, wal_s, gsd, M, N_al, I);
+                std::vector<__nv_bfloat16> ref_small_bf(ref_small.size());
+                for (size_t idx = 0; idx < ref_small.size(); ++idx) ref_small_bf[idx] = __float2bfloat16(ref_small[idx]);
+                auto* d_sm = dev_alloc_copy(h_small);
+                uint8_t *d_sm_fp4 = nullptr, *d_sm_sc = nullptr;
+                __nv_bfloat16 *d_sm_o1 = nullptr, *d_sm_o64 = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_sm_fp4, (size_t)M * (I / 2)));
+                CHECK_CUDA(cudaMalloc(&d_sm_sc, (size_t)M * (I / 16)));
+                CHECK_CUDA(cudaMalloc(&d_sm_o1, (size_t)M * N_al * 2));
+                CHECK_CUDA(cudaMalloc(&d_sm_o64, (size_t)M * N_al * 2));
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_sm, d_sm_fp4, d_sm_sc, M, I, st, 1.0f);
+                ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                    d_sm_fp4, d_sm_sc, dwal_f, dwal_s, gsd, d_sm_o1, d_sk_buf, sk_floats, M, N_al, I, st);
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_sm, d_sm_fp4, d_sm_sc, M, I, st, kAlpha);
+                ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                    d_sm_fp4, d_sm_sc, dwal_f, dwal_s, gsd / kAlpha, d_sm_o64, d_sk_buf, sk_floats, M, N_al, I, st);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                std::vector<__nv_bfloat16> ho1((size_t)M * N_al), ho64((size_t)M * N_al);
+                CHECK_CUDA(cudaMemcpy(ho1.data(), d_sm_o1, ho1.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ho64.data(), d_sm_o64, ho64.size() * 2, cudaMemcpyDeviceToHost));
+                const double cos_a1 = bf16_cosine_sim(ref_small_bf, ho1);
+                const double cos_a64 = bf16_cosine_sim(ref_small_bf, ho64);
+                REQUIRE(cos_a64 > 0.990 && cos_a64 > cos_a1);
+                cudaFree(d_sm); cudaFree(d_sm_fp4); cudaFree(d_sm_sc); cudaFree(d_sm_o1); cudaFree(d_sm_o64);
+            }
 
             cudaFree(dwal_f); cudaFree(dwal_s);
             cudaFree(d_pw); cudaFree(d_nw);

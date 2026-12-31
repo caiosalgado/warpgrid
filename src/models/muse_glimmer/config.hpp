@@ -574,12 +574,28 @@ inline int muse_glimmer_parse_ffn_w4a4_tc_mode(const char* env_val) {
     if (endp == p) return 0;
     while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
     if (*endp != '\0' || v <= 0) return 0;
-    if (v >= 4) return 4;
+    if (v >= 7) return 7;
     return (int)v;
 }
 
 inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
     return muse_glimmer_parse_ffn_w4a4_tc_mode(env_val) > 0;
+}
+
+inline bool muse_glimmer_parse_w4a4_act_scale(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, true);
+}
+
+inline constexpr float muse_glimmer_w4a4_act_pre_scale(
+    bool use_act_scale, float loaded_input_scale, float fallback_pre_scale) {
+    if (!use_act_scale) return 1.0f;
+    if (loaded_input_scale > 0.0f) {
+        const float inv = 1.0f / loaded_input_scale;
+        if (inv < 0.015625f) return 0.015625f;
+        if (inv > 1024.0f) return 1024.0f;
+        return inv;
+    }
+    return (fallback_pre_scale > 0.0f) ? fallback_pre_scale : 1.0f;
 }
 
 inline int muse_glimmer_parse_batch_decode_fast(const char* env_val) {
@@ -696,19 +712,22 @@ inline constexpr bool muse_glimmer_ffn_w4a4_tc_eligible(
 
 inline constexpr bool muse_glimmer_o_w4a4_tc_eligible(
     int mode, bool has_sm120_tc, int M, int D, int Qdim) {
-    return mode >= 2 && has_sm120_tc && M >= 2 && M <= 16 &&
+    const bool enable_o = (mode == 2 || mode == 3 || mode == 4 || mode == 7);
+    return enable_o && has_sm120_tc && M >= 2 && M <= 16 &&
            D > 0 && Qdim > 0 && Qdim <= D && (D & 127) == 0 && (Qdim & 127) == 0;
 }
 
 inline constexpr bool muse_glimmer_qkvg_w4a4_tc_eligible(
     int mode, bool has_sm120_tc, int M, int D, int Qdim, int KVdim) {
-    return mode >= 3 && has_sm120_tc && M >= 2 && M <= 16 &&
+    const bool enable_qkvg = (mode == 3 || mode == 4 || mode == 6);
+    return enable_qkvg && has_sm120_tc && M >= 2 && M <= 16 &&
            D > 0 && Qdim > 0 && KVdim > 0 && (D & 127) == 0;
 }
 
 inline constexpr bool muse_glimmer_lm_head_w4a4_tc_eligible(
     int mode, bool has_sm120_tc, int M, int V, int D) {
-    return mode >= 4 && has_sm120_tc && M >= 2 && M <= 16 &&
+    const bool enable_lm = (mode >= 4);
+    return enable_lm && has_sm120_tc && M >= 2 && M <= 16 &&
            V > 0 && D > 0 && (D & 255) == 0;
 }
 

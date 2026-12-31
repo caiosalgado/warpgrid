@@ -68,7 +68,8 @@ void launch_mg_post_norm_res_pre_norm(
     bool last_row_only = false,
     bool swiz_fast = false,
     uint8_t* next_norm_row_fp4 = nullptr,
-    uint8_t* next_norm_row_sc = nullptr);
+    uint8_t* next_norm_row_sc = nullptr,
+    float fp4_act_pre_scale = 1.0f);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -87,7 +88,8 @@ void launch_mg_post_norm_res_pre_norm_splitk(
     __nv_bfloat16* aux_tap_out = nullptr,
     __half* next_norm_half_scaled = nullptr,
     uint8_t* next_norm_fp4 = nullptr,
-    uint8_t* next_norm_sc = nullptr);
+    uint8_t* next_norm_sc = nullptr,
+    float fp4_act_pre_scale = 1.0f);
 
 void launch_mg_init_v3_carveout();
 
@@ -169,7 +171,8 @@ void launch_mg_quant_bf16_to_nvfp4_rowwise(
     uint8_t* out_sc,
     int M,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float act_pre_scale = 1.0f);
 
 void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
     const __nv_bfloat16* x_bf16,
@@ -185,7 +188,9 @@ void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
     int K,
     cudaStream_t stream,
     float* gate_up_splitk_buf = nullptr,
-    size_t gate_up_splitk_floats = 0);
+    size_t gate_up_splitk_floats = 0,
+    float x_act_pre_scale = 1.0f,
+    float out_act_pre_scale = 1.0f);
 
 void launch_mg_nvfp4_w4a4_tc_gemm(
     const uint8_t* x_fp4,
@@ -370,7 +375,8 @@ void launch_mg_attn_gated_batch(
     __half* out_half_scaled = nullptr,
     uint8_t* out_fp4 = nullptr,
     uint8_t* out_sc = nullptr,
-    bool* wrote_fp4_out = nullptr);
+    bool* wrote_fp4_out = nullptr,
+    float fp4_act_pre_scale = 1.0f);
 
 void launch_mg_nvfp4_lm_head_softcap(
     const __nv_bfloat16* x,
