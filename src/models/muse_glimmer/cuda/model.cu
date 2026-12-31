@@ -440,6 +440,29 @@ void MuseGlimmerModel::load_nvfp4_qkvg_fused_sharded(
         } else {
             throw std::runtime_error("Unsupported weight_scale_2 dtype " + gsi.dtype + " for " + gs_name);
         }
+        const std::string is_name = prefix + ".input_scale";
+        if (st.has(is_name)) {
+            const auto& isi = st.info(is_name);
+            if (isi.dtype == "F32" && isi.nbytes >= sizeof(float)) {
+                st.read_into(is_name, &dst.input_scale, sizeof(float));
+            } else if (isi.dtype == "BF16" && isi.nbytes >= sizeof(uint16_t)) {
+                uint16_t u16 = 0;
+                st.read_into(is_name, &u16, sizeof(uint16_t));
+                uint32_t bits = (uint32_t)u16 << 16;
+                std::memcpy(&dst.input_scale, &bits, sizeof(float));
+            } else if (isi.dtype == "F16" && isi.nbytes >= sizeof(uint16_t)) {
+                uint16_t u16 = 0;
+                st.read_into(is_name, &u16, sizeof(uint16_t));
+                __half h;
+                std::memcpy(&h, &u16, sizeof(uint16_t));
+                dst.input_scale = __half2float(h);
+            }
+            if (!(dst.input_scale > 0.0f) || !std::isfinite(dst.input_scale)) {
+                dst.input_scale = 0.0f;
+            } else {
+                w4a4_input_scale_count_++;
+            }
+        }
         weight_bytes_total_ += w_bytes + sc_bytes;
     };
 
@@ -456,6 +479,9 @@ void MuseGlimmerModel::load_nvfp4_qkvg_fused_sharded(
     qkvg.global_scale = muse_glimmer_fused_qkvg_alpha_ref(
         lw.q_proj.global_scale, lw.k_proj.global_scale,
         lw.v_proj.global_scale, lw.gate_proj.global_scale);
+    qkvg.input_scale = std::max(
+        std::max(lw.q_proj.input_scale, lw.k_proj.input_scale),
+        std::max(lw.v_proj.input_scale, lw.gate_proj.input_scale));
     lw.qkvg_proj = qkvg;
 }
 
@@ -527,6 +553,29 @@ void MuseGlimmerModel::load_nvfp4_gate_up_fused_sharded(
         } else {
             throw std::runtime_error("Unsupported weight_scale_2 dtype " + gsi.dtype + " for " + gs_name);
         }
+        const std::string is_name = prefix + ".input_scale";
+        if (st.has(is_name)) {
+            const auto& isi = st.info(is_name);
+            if (isi.dtype == "F32" && isi.nbytes >= sizeof(float)) {
+                st.read_into(is_name, &dst.input_scale, sizeof(float));
+            } else if (isi.dtype == "BF16" && isi.nbytes >= sizeof(uint16_t)) {
+                uint16_t u16 = 0;
+                st.read_into(is_name, &u16, sizeof(uint16_t));
+                uint32_t bits = (uint32_t)u16 << 16;
+                std::memcpy(&dst.input_scale, &bits, sizeof(float));
+            } else if (isi.dtype == "F16" && isi.nbytes >= sizeof(uint16_t)) {
+                uint16_t u16 = 0;
+                st.read_into(is_name, &u16, sizeof(uint16_t));
+                __half h;
+                std::memcpy(&h, &u16, sizeof(uint16_t));
+                dst.input_scale = __half2float(h);
+            }
+            if (!(dst.input_scale > 0.0f) || !std::isfinite(dst.input_scale)) {
+                dst.input_scale = 0.0f;
+            } else {
+                w4a4_input_scale_count_++;
+            }
+        }
         weight_bytes_total_ += w_bytes + sc_bytes;
     };
 
@@ -536,6 +585,7 @@ void MuseGlimmerModel::load_nvfp4_gate_up_fused_sharded(
     launch_mg_swizzle_nvfp4_scales(gu.sc, gu.sc_swiz, layout.N_total, D >> 4, stream);
     gu.global_scale = muse_glimmer_fused_pair_alpha_ref(
         lw.mlp_gate_proj.global_scale, lw.mlp_up_proj.global_scale);
+    gu.input_scale = std::max(lw.mlp_gate_proj.input_scale, lw.mlp_up_proj.input_scale);
     lw.mlp_gate_up_proj = gu;
 }
 

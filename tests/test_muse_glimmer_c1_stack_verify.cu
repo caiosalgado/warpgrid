@@ -1122,7 +1122,9 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
             CHECK_CUDA(cudaMemsetAsync(d_sc_fus, 0, hs1.size(), st));
             ink::launch_mg_post_norm_res_pre_norm(
                 d_al_bf16, d_pw, d_res_fus, d_nw, nullptr, M, N_al, 1e-8f, 1e-5f, true, st,
-                nullptr, nullptr, d_fp4_fus, d_sc_fus);
+                nullptr, nullptr,
+                false, nullptr, nullptr, 0, 0, nullptr, false, false,
+                d_fp4_fus, d_sc_fus);
             CHECK_CUDA(cudaStreamSynchronize(st));
             CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
             CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));

@@ -50404,6 +50404,67 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 1, 131072, 6656));
         EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6528));
     });
+    run_test("muse_glimmer_unified_no1_coexistence_pf5_tc7_q16", []() {
+        // 1. Strict default-OFF invariant across all three #1 optimization tracks
+        const int pf_def = ink::muse_glimmer_parse_prefill_fast_mode(nullptr);
+        const int tc_def = ink::muse_glimmer_parse_ffn_w4a4_tc_mode(nullptr);
+        const auto t1_def = ink::muse_glimmer_t1_exact_resolve(0, -1, -1, -1);
+        const auto lp_def = ink::muse_glimmer_long_prefill_opts_resolve(pf_def, -1, -1, -1, -1);
+        EXPECT_EQ(pf_def, 0);
+        EXPECT_EQ(tc_def, 0);
+        EXPECT_EQ(t1_def.attn_fast, 0);
+        EXPECT_TRUE(!lp_def.any_enabled());
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, t1_def.attn_fast));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc_def > 0, true, 8, 6656, 24960));
+
+        // 2. Simultaneous opt-in: PF=5 + TC=7 (act_scale=2) + ATTN_FAST=6 all parse & activate cleanly
+        const int pf = ink::muse_glimmer_parse_prefill_fast_mode("5");
+        const int tc = ink::muse_glimmer_parse_ffn_w4a4_tc_mode("7");
+        const int act_sc = ink::muse_glimmer_parse_w4a4_act_scale_mode("2");
+        const auto t1 = ink::muse_glimmer_t1_exact_resolve(0, 6, -1, -1);
+        const auto lp = ink::muse_glimmer_long_prefill_opts_resolve(pf, -1, -1, -1, -1);
+        EXPECT_EQ(pf, 5);
+        EXPECT_EQ(tc, 7);
+        EXPECT_EQ(act_sc, 2);
+        EXPECT_EQ(t1.attn_fast, 6);
+        EXPECT_TRUE(lp.swiz_fast);
+        EXPECT_TRUE(lp.fused_qkvg);
+        EXPECT_TRUE(lp.fused_gate_up);
+        EXPECT_TRUE(lp.last_layer_m1);
+        EXPECT_TRUE(lp.prefill_attn_fused_quant);
+        EXPECT_EQ(lp.prefill_fa2_v2_mode, 1);
+        EXPECT_EQ(lp.lt_autotune_level, 2);
+        EXPECT_EQ(lp.mlp_slice, 0);
+        EXPECT_TRUE(lp.lt_autotune);
+        EXPECT_TRUE(lp.qkvg_zero_copy_g);
+        EXPECT_TRUE(lp.qkvg_inplace_q);
+
+        // 3. Regime disjointness & zero conflict across T=1, B=2..16 decode, and T>16 prefill:
+        //    - T=1 decode: ATTN_FAST=6 Q16 active (S=48); W4A4 TC=7 inactive (B<2)
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(t1.attn_fast), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, t1.attn_fast), 48);
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 1, 6656, 24960));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 1, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 1, 202048, 6656));
+
+        //    - B=8 batch decode: W4A4 TC=7 (FFN + O + LM_head, non-QKVG) active; T1 Q16 inactive (T>1)
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(8, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 8, 6656, 24960));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 8, 202048, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(tc, true, 8, 6656, 4096, 256));
+
+        //    - T=256 long prefill: PF=5 active (fused norm+swiz blk16=416, fused GateUp/QKVG); W4A4 TC=7 & T1 Q16 inactive
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(256, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 256, 6656, 24960));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 256, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 256, 202048, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_prefill_fused_norm_swiz_eligible(pf, 6656));
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(lp.swiz_fast, 6656), 416);
+        EXPECT_TRUE(ink::muse_glimmer_fused_gate_up_load_eligible(lp.fused_gate_up, true, 24960, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_fused_qkvg_load_eligible(lp.fused_qkvg, true, true, 4096, 256, 6656));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
