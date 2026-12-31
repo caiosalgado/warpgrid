@@ -1316,7 +1316,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 "verify_argmax_par=%d, df2_fast_commit=%d, decode_lt_lm_head_min_b=%d, "
                 "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d, prefill_cpu_topk64=%d, prefill_fast=%d, "
                 "swiz_fast=%d, mlp_slice=%d, fused_qkvg=%d, last_layer_m1=%d, attn_fused_quant=%d, fa2_v2=%d, "
-                "lt_autotune=%d, qkvg_zero_copy_g=%d, fused_gate_up=%d\n",
+                "lt_autotune=%d, qkvg_zero_copy_g=%d, fused_gate_up=%d, qkvg_inplace_q=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_coal256_v3 ? 1 : 0,
                 use_gate_up_sk2 ? 1 : 0, use_ffn_w4a4_tc ? 1 : 0,
                 batch_decode_fast_mode, batch_attn_fast_mode,
@@ -1332,7 +1332,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 long_prefill_opts_.prefill_fa2_v2_mode,
                 long_prefill_opts_.lt_autotune ? 1 : 0,
                 long_prefill_opts_.qkvg_zero_copy_g ? 1 : 0,
-                long_prefill_opts_.fused_gate_up ? 1 : 0);
+                long_prefill_opts_.fused_gate_up ? 1 : 0,
+                long_prefill_opts_.qkvg_inplace_q ? 1 : 0);
     }
 }
 
@@ -2014,10 +2015,44 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
     if (do_autotune) {
         plan.autotuned = true;
         if (returned > 1) {
-            cudaEvent_t ev_start = nullptr, ev_end = nullptr;
-            if (cudaEventCreate(&ev_start) == cudaSuccess && cudaEventCreate(&ev_end) == cudaSuccess) {
+            constexpr int kSpinupRuns = 4;
+            constexpr int kWarmupRuns = 2;
+            constexpr int kTuneReps = 5;
+            cudaEvent_t evs[kTuneReps + 1]{};
+            bool ev_ok = true;
+            for (int e = 0; e <= kTuneReps; ++e) {
+                if (cudaEventCreate(&evs[e]) != cudaSuccess) {
+                    ev_ok = false;
+                    (void)cudaGetLastError();
+                    break;
+                }
+            }
+            if (ev_ok) {
                 const float alpha = 1.0f;
                 const float beta = 0.0f;
+                // GPU clock-spinup: 4 untimed launches of first valid candidate + stream sync
+                // so boost clocks settle before timing candidate 0 on cold shapes.
+                for (int j = 0; j < returned; ++j) {
+                    if (heurs[j].state != CUBLAS_STATUS_SUCCESS ||
+                        heurs[j].workspaceSize > lt_workspace_bytes_) {
+                        continue;
+                    }
+                    for (int s = 0; s < kSpinupRuns; ++s) {
+                        if (cublasLtMatmul(
+                                cublas_lt, fp4_lt_desc, &alpha,
+                                a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
+                                &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
+                                &heurs[j].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                            (void)cudaGetLastError();
+                            break;
+                        }
+                    }
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    break;
+                }
+
                 int best_idx = 0;
                 float best_ms = std::numeric_limits<float>::max();
                 float heur0_ms = -1.0f;
@@ -2027,21 +2062,9 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                         heurs[i].workspaceSize > lt_workspace_bytes_) {
                         continue;
                     }
-                    // 1 warmup launch
-                    if (cublasLtMatmul(
-                            cublas_lt, fp4_lt_desc, &alpha,
-                            a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
-                            &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
-                            &heurs[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
-                        (void)cudaGetLastError();
-                        continue;
-                    }
-                    if (cudaEventRecord(ev_start, stream) != cudaSuccess) {
-                        (void)cudaGetLastError();
-                        continue;
-                    }
                     bool ok = true;
-                    for (int r = 0; r < 2; ++r) {
+                    // 2 warmup launches
+                    for (int w = 0; w < kWarmupRuns; ++w) {
                         if (cublasLtMatmul(
                                 cublas_lt, fp4_lt_desc, &alpha,
                                 a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
@@ -2051,21 +2074,43 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                             break;
                         }
                     }
-                    if (!ok || cudaEventRecord(ev_end, stream) != cudaSuccess ||
-                        cudaEventSynchronize(ev_end) != cudaSuccess) {
+                    if (!ok || cudaEventRecord(evs[0], stream) != cudaSuccess) {
                         (void)cudaGetLastError();
                         continue;
                     }
-                    float total_ms = 0.0f;
-                    if (cudaEventElapsedTime(&total_ms, ev_start, ev_end) != cudaSuccess) {
+                    // 5 timed launches with back-to-back events (single sync after all 5 -> true median)
+                    for (int r = 0; r < kTuneReps; ++r) {
+                        if (cublasLtMatmul(
+                                cublas_lt, fp4_lt_desc, &alpha,
+                                a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
+                                &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
+                                &heurs[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS ||
+                            cudaEventRecord(evs[r + 1], stream) != cudaSuccess) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok || cudaEventSynchronize(evs[kTuneReps]) != cudaSuccess) {
                         (void)cudaGetLastError();
                         continue;
                     }
-                    const float avg_ms = total_ms * 0.5f;
-                    if (i == 0) heur0_ms = avg_ms;
+                    float reps[kTuneReps]{};
+                    for (int r = 0; r < kTuneReps; ++r) {
+                        if (cudaEventElapsedTime(&reps[r], evs[r], evs[r + 1]) != cudaSuccess) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        (void)cudaGetLastError();
+                        continue;
+                    }
+                    std::sort(reps, reps + kTuneReps);
+                    const float med_ms = reps[kTuneReps / 2];
+                    if (i == 0) heur0_ms = med_ms;
                     ++tested;
-                    if (avg_ms < best_ms) {
-                        best_ms = avg_ms;
+                    if (med_ms < best_ms) {
+                        best_ms = med_ms;
                         best_idx = i;
                     }
                 }
@@ -2077,8 +2122,9 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                             (heur0_ms >= 0.0f) ? heur0_ms : best_ms);
                 }
             }
-            if (ev_start) (void)cudaEventDestroy(ev_start);
-            if (ev_end) (void)cudaEventDestroy(ev_end);
+            for (int e = 0; e <= kTuneReps; ++e) {
+                if (evs[e]) (void)cudaEventDestroy(evs[e]);
+            }
         }
     }
 
@@ -2755,6 +2801,12 @@ void MuseGlimmerModel::forward_tokens_gpu(
             T, HD, kv_int2_layer, verify_splitk_tc_ok,
             kvqsa_loaded_, lw.has_kvqsa,
             will_use_fast_or_v2_attn);
+        const bool use_qkvg_inplace_q = muse_glimmer_qkvg_inplace_q_eligible(
+            long_prefill_opts_.qkvg_inplace_q,
+            use_fused_qkvg_lt,
+            T, HD, kv_int2_layer, verify_splitk_tc_ok,
+            kvqsa_loaded_, lw.has_kvqsa,
+            will_use_fast_or_v2_attn);
         bool attn_wrote_half_scaled = false;
         bool attn_wrote_nvfp4_swiz = false;
 
@@ -2789,10 +2841,12 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     lw.k_proj.global_scale / alpha_ref,
                     lw.v_proj.global_scale / alpha_ref,
                     lw.gate_proj.global_scale / alpha_ref,
-                    d_q, use_qkvg_zero_copy_g ? nullptr : d_gate,
+                    use_qkvg_inplace_q ? d_mlp_gate : d_q,
+                    use_qkvg_zero_copy_g ? nullptr : d_gate,
                     slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                     pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta,
-                    cfg.rms_norm_eps, cfg.qk_scale_factor, stream, rope_lut, d_real_T);
+                    cfg.rms_norm_eps, cfg.qk_scale_factor, stream, rope_lut, d_real_T,
+                    use_qkvg_inplace_q ? N_qkvg : 0);
             } else {
                 launch_mg_qk_norm_rope_kv_write(
                     d_q, d_k, d_v, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
@@ -2800,6 +2854,8 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     cfg.rms_norm_eps, cfg.qk_scale_factor, stream, rope_lut, prefill_fast_mode > 0, d_real_T);
             }
 
+            const __nv_bfloat16* attn_q_ptr = use_qkvg_inplace_q ? d_mlp_gate : d_q;
+            const int attn_q_stride = use_qkvg_inplace_q ? N_qkvg : 0;
             const __nv_bfloat16* attn_gate_ptr =
                 use_qkvg_zero_copy_g ? (d_mlp_gate + (size_t)(Qdim + 2 * KVdim)) : d_gate;
             const int attn_gate_stride = use_qkvg_zero_copy_g ? N_qkvg : 0;
@@ -2868,7 +2924,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     attn_wrote_half_scaled = fuse_verify_attn_half;
                 } else {
                     launch_mg_attn_gated(
-                        d_q, attn_gate_ptr, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
+                        attn_q_ptr, attn_gate_ptr, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                         fuse_attn_nvfp4 ? nullptr : d_attn_out,
                         pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
                         lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk,
@@ -2877,7 +2933,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                         fuse_attn_nvfp4 ? d_act_sc_swiz : nullptr,
                         M_pad_T, M_s_pad_T,
                         long_prefill_opts_.prefill_fa2_v2_mode,
-                        attn_gate_stride, attn_gate_scale);
+                        attn_gate_stride, attn_gate_scale, attn_q_stride);
                     attn_wrote_nvfp4_swiz = fuse_attn_nvfp4;
                 }
             } else if (verify_splitk_tc_ok) {
@@ -2889,7 +2945,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 attn_wrote_half_scaled = fuse_verify_attn_half;
             } else {
                 launch_mg_attn_gated(
-                    d_q, attn_gate_ptr, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
+                    attn_q_ptr, attn_gate_ptr, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                     fuse_attn_nvfp4 ? nullptr : d_attn_out,
                     pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
                     lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk,
@@ -2898,7 +2954,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     fuse_attn_nvfp4 ? d_act_sc_swiz : nullptr,
                     M_pad_T, M_s_pad_T,
                     long_prefill_opts_.prefill_fa2_v2_mode,
-                    attn_gate_stride, attn_gate_scale);
+                    attn_gate_stride, attn_gate_scale, attn_q_stride);
                 attn_wrote_nvfp4_swiz = fuse_attn_nvfp4;
             }
         });

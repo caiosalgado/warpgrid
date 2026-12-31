@@ -277,7 +277,8 @@ void launch_mg_attn_gated(
     int M_s_pad = 0,
     int fa2_v2_mode = 0,
     int gate_row_stride = 0,
-    float gate_scale = 1.0f);
+    float gate_scale = 1.0f,
+    int q_row_stride = 0);
 
 void launch_mg_attn_gated_verify_splitk_tc(
     const __nv_bfloat16* q,
@@ -558,7 +559,8 @@ void launch_mg_qk_norm_rope_kv_write_qkvg(
     float qk_scale_factor,
     cudaStream_t stream,
     const float* d_inv_freq = nullptr,
-    const int32_t* d_real_T = nullptr);
+    const int32_t* d_real_T = nullptr,
+    int q_out_row_stride = 0);
 
 void launch_mg_rdma_pack_bf16_signal(
     const __nv_bfloat16* src,

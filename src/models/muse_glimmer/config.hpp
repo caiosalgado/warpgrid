@@ -980,11 +980,12 @@ struct MuseGlimmerLongPrefillOpts {
     bool lt_autotune = false;              // L6a: WARPGRID_MG_PREFILL_LT_AUTOTUNE (0/1; auto-ON only if PF>=5 unless explicit 0)
     bool qkvg_zero_copy_g = false;         // L6b: WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G (0/1; auto-ON only if PF>=5 unless explicit 0)
     bool fused_gate_up = false;            // L6c: WARPGRID_MG_PREFILL_FUSED_GATE_UP (0/1; auto-ON only if PF>=5 unless explicit 0)
+    bool qkvg_inplace_q = false;           // L6d: WARPGRID_MG_PREFILL_QKVG_INPLACE_Q (0/1; auto-ON if PF>=5 && qkvg_zero_copy_g unless explicit 0)
 
     constexpr bool any_enabled() const {
         return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1 ||
                prefill_attn_fused_quant || prefill_fa2_v2_mode > 0 ||
-               lt_autotune || qkvg_zero_copy_g || fused_gate_up;
+               lt_autotune || qkvg_zero_copy_g || fused_gate_up || qkvg_inplace_q;
     }
 };
 
@@ -998,7 +999,8 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     int fa2_v2_raw = -1,
     int lt_autotune_raw = -1,
     int qkvg_zero_copy_g_raw = -1,
-    int fused_gate_up_raw = -1) {
+    int fused_gate_up_raw = -1,
+    int qkvg_inplace_q_raw = -1) {
     MuseGlimmerLongPrefillOpts o{};
     const bool pf4 = (prefill_fast_mode >= 4);
     const bool pf5 = (prefill_fast_mode >= 5);
@@ -1013,6 +1015,7 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     o.lt_autotune = (lt_autotune_raw >= 0) ? (lt_autotune_raw > 0) : pf5;
     o.qkvg_zero_copy_g = (qkvg_zero_copy_g_raw >= 0) ? (qkvg_zero_copy_g_raw > 0) : pf5;
     o.fused_gate_up = (fused_gate_up_raw >= 0) ? (fused_gate_up_raw > 0) : pf5;
+    o.qkvg_inplace_q = (qkvg_inplace_q_raw >= 0) ? (qkvg_inplace_q_raw > 0) : (pf5 && o.qkvg_zero_copy_g);
     return o;
 }
 
@@ -1026,7 +1029,8 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
     const char* fa2_v2_env = nullptr,
     const char* lt_autotune_env = nullptr,
     const char* qkvg_zero_copy_g_env = nullptr,
-    const char* fused_gate_up_env = nullptr) {
+    const char* fused_gate_up_env = nullptr,
+    const char* qkvg_inplace_q_env = nullptr) {
     return muse_glimmer_long_prefill_opts_resolve(
         prefill_fast_mode,
         muse_glimmer_parse_opt_int_str(swiz_fast_env),
@@ -1037,7 +1041,8 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
         muse_glimmer_parse_opt_int_str(fa2_v2_env),
         muse_glimmer_parse_opt_int_str(lt_autotune_env),
         muse_glimmer_parse_opt_int_str(qkvg_zero_copy_g_env),
-        muse_glimmer_parse_opt_int_str(fused_gate_up_env));
+        muse_glimmer_parse_opt_int_str(fused_gate_up_env),
+        muse_glimmer_parse_opt_int_str(qkvg_inplace_q_env));
 }
 
 inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int prefill_fast_mode) {
@@ -1051,7 +1056,8 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int pr
         std::getenv("WARPGRID_MG_PREFILL_FA2_V2"),
         std::getenv("WARPGRID_MG_PREFILL_LT_AUTOTUNE"),
         std::getenv("WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G"),
-        std::getenv("WARPGRID_MG_PREFILL_FUSED_GATE_UP"));
+        std::getenv("WARPGRID_MG_PREFILL_FUSED_GATE_UP"),
+        std::getenv("WARPGRID_MG_PREFILL_QKVG_INPLACE_Q"));
 }
 
 inline constexpr bool muse_glimmer_lt_autotune_eligible(
@@ -1080,6 +1086,22 @@ inline constexpr bool muse_glimmer_qkvg_zero_copy_g_eligible(
            !verify_splitk_tc_ok &&
            !(kvqsa_loaded && has_kvqsa && T <= 16) &&
            uses_fast_or_v2_attn;
+}
+
+inline constexpr bool muse_glimmer_qkvg_inplace_q_eligible(
+    bool qkvg_inplace_q_opt,
+    bool use_fused_qkvg_lt,
+    int T,
+    int head_dim,
+    bool kv_int2_layer,
+    bool verify_splitk_tc_ok,
+    bool kvqsa_loaded,
+    bool has_kvqsa,
+    bool uses_fast_or_v2_attn) {
+    return muse_glimmer_qkvg_zero_copy_g_eligible(
+        qkvg_inplace_q_opt, use_fused_qkvg_lt, T, head_dim,
+        kv_int2_layer, verify_splitk_tc_ok, kvqsa_loaded, has_kvqsa,
+        uses_fast_or_v2_attn);
 }
 
 inline constexpr bool muse_glimmer_fused_gate_up_load_eligible(

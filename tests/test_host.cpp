@@ -49695,6 +49695,25 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // 0 bank conflicts on ldmatrix.x4 (4 8-lane groups) for K (L4b-x4 paired nt=2p, 2p+1)
+            for (int p = 0; p < 4; ++p) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int ld_k_row_off = ((lane & 16) ? 8 : 0) + (lane & 7);
+                            const int ld_k_col_off = (lane & 8) ? 8 : 0;
+                            const int kr = p * 16 + ld_k_row_off;
+                            const int bg = bank_group_16b(kr, d0 + ld_k_col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
             // 0 bank conflicts on ldmatrix.x2.trans (2 8-lane groups) for V
             for (int vk_base = 0; vk_base < 64; vk_base += 16) {
                 for (int dt = 0; dt < 16; ++dt) {
@@ -49704,6 +49723,24 @@ int main(int argc, char** argv) {
                             const int lane = g * 8 + l;
                             const int vr = vk_base + (lane & 15);
                             const int bg = bank_group_16b(vr, dt * 8);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x4.trans (4 8-lane groups) for V (L4b-x4 paired dt=2dp, 2dp+1)
+            for (int vk_base = 0; vk_base < 64; vk_base += 16) {
+                for (int dp = 0; dp < 8; ++dp) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int vr = vk_base + (lane & 15);
+                            const int ld_v_col_off = (lane & 16) ? 8 : 0;
+                            const int bg = bank_group_16b(vr, dp * 16 + ld_v_col_off);
                             EXPECT_TRUE(bg >= 0 && bg < 8);
                             mask |= (1u << bg);
                         }
@@ -49844,53 +49881,60 @@ int main(int argc, char** argv) {
         // 1. Env parsing defaults: all OFF at PF=0..3, PF=4 keeps mlp_slice=1 & L6 OFF, PF=5 sets mlp_slice=0 & L6a/b/c ON
         {
             const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
-                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             EXPECT_EQ(off0.mlp_slice, 0);
             EXPECT_TRUE(!off0.lt_autotune);
             EXPECT_TRUE(!off0.qkvg_zero_copy_g);
             EXPECT_TRUE(!off0.fused_gate_up);
+            EXPECT_TRUE(!off0.qkvg_inplace_q);
             EXPECT_TRUE(!off0.any_enabled());
 
             const auto off3 = ink::muse_glimmer_long_prefill_opts_from_strings(
-                3, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                3, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             EXPECT_TRUE(!off3.any_enabled());
 
             const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
-                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             EXPECT_EQ(pf4.mlp_slice, 1);
-            EXPECT_TRUE(!pf4.lt_autotune && !pf4.qkvg_zero_copy_g && !pf4.fused_gate_up);
+            EXPECT_TRUE(!pf4.lt_autotune && !pf4.qkvg_zero_copy_g && !pf4.fused_gate_up && !pf4.qkvg_inplace_q);
 
             const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
-                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             EXPECT_EQ(pf5.mlp_slice, 0);
             EXPECT_TRUE(pf5.swiz_fast && pf5.fused_qkvg && pf5.last_layer_m1);
             EXPECT_TRUE(pf5.prefill_attn_fused_quant && pf5.prefill_fa2_v2_mode == 1);
-            EXPECT_TRUE(pf5.lt_autotune && pf5.qkvg_zero_copy_g && pf5.fused_gate_up);
+            EXPECT_TRUE(pf5.lt_autotune && pf5.qkvg_zero_copy_g && pf5.fused_gate_up && pf5.qkvg_inplace_q);
 
             // Explicit overrides under PF=5
             const auto pf5_slice6 = ink::muse_glimmer_long_prefill_opts_from_strings(
-                5, nullptr, "6", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                5, nullptr, "6", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             EXPECT_EQ(pf5_slice6.mlp_slice, 6);
             const auto pf5_no_l6a = ink::muse_glimmer_long_prefill_opts_from_strings(
-                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr, nullptr);
-            EXPECT_TRUE(!pf5_no_l6a.lt_autotune && pf5_no_l6a.qkvg_zero_copy_g && pf5_no_l6a.fused_gate_up);
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!pf5_no_l6a.lt_autotune && pf5_no_l6a.qkvg_zero_copy_g && pf5_no_l6a.fused_gate_up && pf5_no_l6a.qkvg_inplace_q);
             const auto pf5_no_l6b = ink::muse_glimmer_long_prefill_opts_from_strings(
-                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr);
-            EXPECT_TRUE(pf5_no_l6b.lt_autotune && !pf5_no_l6b.qkvg_zero_copy_g && pf5_no_l6b.fused_gate_up);
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr, nullptr);
+            EXPECT_TRUE(pf5_no_l6b.lt_autotune && !pf5_no_l6b.qkvg_zero_copy_g && pf5_no_l6b.fused_gate_up && !pf5_no_l6b.qkvg_inplace_q);
             const auto pf5_no_l6c = ink::muse_glimmer_long_prefill_opts_from_strings(
-                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0");
-            EXPECT_TRUE(pf5_no_l6c.lt_autotune && pf5_no_l6c.qkvg_zero_copy_g && !pf5_no_l6c.fused_gate_up);
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(pf5_no_l6c.lt_autotune && pf5_no_l6c.qkvg_zero_copy_g && !pf5_no_l6c.fused_gate_up && pf5_no_l6c.qkvg_inplace_q);
+            const auto pf5_no_l6d = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_l6d.lt_autotune && pf5_no_l6d.qkvg_zero_copy_g && pf5_no_l6d.fused_gate_up && !pf5_no_l6d.qkvg_inplace_q);
 
             // Individual standalone opt-in at PF=0
             const auto solo_l6a = ink::muse_glimmer_long_prefill_opts_from_strings(
-                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr);
-            EXPECT_TRUE(solo_l6a.lt_autotune && !solo_l6a.qkvg_zero_copy_g && !solo_l6a.fused_gate_up && solo_l6a.any_enabled());
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr, nullptr);
+            EXPECT_TRUE(solo_l6a.lt_autotune && !solo_l6a.qkvg_zero_copy_g && !solo_l6a.fused_gate_up && !solo_l6a.qkvg_inplace_q && solo_l6a.any_enabled());
             const auto solo_l6b = ink::muse_glimmer_long_prefill_opts_from_strings(
-                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
-            EXPECT_TRUE(!solo_l6b.lt_autotune && solo_l6b.qkvg_zero_copy_g && !solo_l6b.fused_gate_up && solo_l6b.any_enabled());
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr);
+            EXPECT_TRUE(!solo_l6b.lt_autotune && solo_l6b.qkvg_zero_copy_g && !solo_l6b.fused_gate_up && !solo_l6b.qkvg_inplace_q && solo_l6b.any_enabled());
             const auto solo_l6c = ink::muse_glimmer_long_prefill_opts_from_strings(
-                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
-            EXPECT_TRUE(!solo_l6c.lt_autotune && !solo_l6c.qkvg_zero_copy_g && solo_l6c.fused_gate_up && solo_l6c.any_enabled());
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(!solo_l6c.lt_autotune && !solo_l6c.qkvg_zero_copy_g && solo_l6c.fused_gate_up && !solo_l6c.qkvg_inplace_q && solo_l6c.any_enabled());
+            const auto solo_l6d = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_l6d.lt_autotune && !solo_l6d.qkvg_zero_copy_g && !solo_l6d.fused_gate_up && solo_l6d.qkvg_inplace_q && solo_l6d.any_enabled());
         }
 
         // 2. L6a: cublasLt autotune guard (CUDA graph capture safety + M_pad threshold)
@@ -49926,6 +49970,28 @@ int main(int argc, char** argv) {
                 true, true, 16, 128, false, false, true, true, true));
             EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
                 true, true, 4096, 128, false, false, false, false, false)); // legacy tc_kernel fallback blocked
+
+            // L6d: in-place Q eligibility guard
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 32, 128, false, false, false, false, true));
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, false, true, true, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                false, true, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, false, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 31, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 64, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, true, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, true, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 16, 128, false, false, true, true, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, false, false, false, false));
         }
 
         // 4. L6c: W_gate_up layout, swizzle sub-pointer identity, and pair alpha_ref edge cases

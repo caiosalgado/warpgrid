@@ -166,6 +166,18 @@ __device__ __forceinline__ void mg_ldmatrix_x2_trans(
 #endif
 }
 
+__device__ __forceinline__ void mg_ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#else
+    (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
 __device__ __forceinline__ float mg_e2m1(uint32_t nib) {
     static constexpr float kLut[16] = {
@@ -9691,7 +9703,8 @@ __global__ void mg_attn_gated_prefill_fast_tc_kernel(
     int M_pad = 0,
     int M_s_pad = 0,
     int gate_row_stride = 0,
-    float gate_scale = 1.0f) {
+    float gate_scale = 1.0f,
+    int q_row_stride = 0) {
     static_assert(BQ == 32 || BQ == 64, "BQ must be 32 or 64");
     constexpr int HD = 128;
     constexpr int HD_PAD = 136;
@@ -9736,6 +9749,7 @@ __global__ void mg_attn_gated_prefill_fast_tc_kernel(
     __nv_bfloat16 (&sh_k)[BK][HD_PAD] = smem_u.qkv.k;
     __nv_bfloat16 (&sh_v)[BK][HD_PAD] = smem_u.qkv.v;
 
+    const size_t q_stride = (q_row_stride > 0) ? (size_t)q_row_stride : ((size_t)Hq * (size_t)HD);
     for (int idx = threadIdx.x; idx < BQ * (HD / 8); idx += blockDim.x) {
         const int r = idx >> 4;
         const int c8 = (idx & 15) << 3;
@@ -9743,7 +9757,7 @@ __global__ void mg_attn_gated_prefill_fast_tc_kernel(
         if (qt < T) {
             mg_cp_async_cg_16(
                 &sh_q[r][c8],
-                q + ((size_t)qt * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)c8);
+                q + (size_t)qt * q_stride + (size_t)h * (size_t)HD + (size_t)c8);
         } else {
             *reinterpret_cast<uint4*>(&sh_q[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -10113,7 +10127,7 @@ __device__ __forceinline__ void mg_fa2_v2_tile_step(
     mg_fa2_v2_load_kv_tile(sh_v, v_cache, kv_head, Hkv, kb, kb_slot, k_limit, kv_cap);
     mg_cp_async_commit();
 
-    // 3. S = Q @ sh_k_cur^T (8 x 8 = 64 m16n8k16 MMAs/warp).
+    // 3. S = Q @ sh_k_cur^T (8 x 8 = 64 m16n8k16 MMAs/warp; 32 ldmatrix.x4 instead of 64 ldmatrix.x2).
     float s[8][4];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -10123,7 +10137,12 @@ __device__ __forceinline__ void mg_fa2_v2_tile_step(
         s[k][3] = 0.0f;
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const int ld_k_row_off = lane & 7;
+    // ldmatrix.x4 maps:
+    //   mat0 (lanes  0.. 7) -> bk0[0]: rows p*16 + 0.. 7, cols d0 + 0
+    //   mat1 (lanes  8..15) -> bk0[1]: rows p*16 + 0.. 7, cols d0 + 8
+    //   mat2 (lanes 16..23) -> bk1[0]: rows p*16 + 8..15, cols d0 + 0
+    //   mat3 (lanes 24..31) -> bk1[1]: rows p*16 + 8..15, cols d0 + 8
+    const int ld_k_row_off = ((lane & 16) ? 8 : 0) + (lane & 7);
     const int ld_k_col_off = (lane & 8) ? 8 : 0;
 #else
     const int group = lane >> 2;
@@ -10132,17 +10151,23 @@ __device__ __forceinline__ void mg_fa2_v2_tile_step(
     for (int dt = 0; dt < 8; ++dt) {
         const int d0 = dt * 16;
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            uint32_t bk[2];
+        for (int p = 0; p < 4; ++p) {
+            uint32_t bk0[2], bk1[2];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            const int kr = k * 8 + ld_k_row_off;
-            mg_ldmatrix_x2(bk[0], bk[1], &sh_k_cur[kr][mg_swiz128_col(kr, d0 + ld_k_col_off)]);
+            const int kr = p * 16 + ld_k_row_off;
+            mg_ldmatrix_x4(
+                bk0[0], bk0[1], bk1[0], bk1[1],
+                &sh_k_cur[kr][mg_swiz128_col(kr, d0 + ld_k_col_off)]);
 #else
-            const int kr = k * 8 + group;
-            bk[0] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr][mg_swiz128_col(kr, d0 + tid_g * 2)]);
-            bk[1] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr][mg_swiz128_col(kr, d0 + tid_g * 2 + 8)]);
+            const int kr0 = (2 * p) * 8 + group;
+            const int kr1 = (2 * p + 1) * 8 + group;
+            bk0[0] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr0][mg_swiz128_col(kr0, d0 + tid_g * 2)]);
+            bk0[1] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr0][mg_swiz128_col(kr0, d0 + tid_g * 2 + 8)]);
+            bk1[0] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr1][mg_swiz128_col(kr1, d0 + tid_g * 2)]);
+            bk1[1] = *reinterpret_cast<const uint32_t*>(&sh_k_cur[kr1][mg_swiz128_col(kr1, d0 + tid_g * 2 + 8)]);
 #endif
-            mg_mma_m16n8k16_bf16(s[k], q_reg[dt], bk, s[k]);
+            mg_mma_m16n8k16_bf16(s[2 * p + 0], q_reg[dt], bk0, s[2 * p + 0]);
+            mg_mma_m16n8k16_bf16(s[2 * p + 1], q_reg[dt], bk1, s[2 * p + 1]);
         }
     }
 
@@ -10266,30 +10291,46 @@ __device__ __forceinline__ void mg_fa2_v2_tile_step(
         mg_cp_async_commit();
     }
 
-    // 7. O += P @ sh_v (16 x 4 = 64 m16n8k16 MMAs/warp).
+    // 7. O += P @ sh_v (16 x 4 = 64 m16n8k16 MMAs/warp; 32 ldmatrix.x4.trans instead of 64 ldmatrix.x2.trans).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // ldmatrix.x4.trans maps:
+    //   mat0 (lanes  0.. 7) -> vb0[0]: rows ki*16 + 0.. 7, cols dp*16 + 0
+    //   mat1 (lanes  8..15) -> vb0[1]: rows ki*16 + 8..15, cols dp*16 + 0
+    //   mat2 (lanes 16..23) -> vb1[0]: rows ki*16 + 0.. 7, cols dp*16 + 8
+    //   mat3 (lanes 24..31) -> vb1[1]: rows ki*16 + 8..15, cols dp*16 + 8
     const int ld_v_row_off = lane & 15;
+    const int ld_v_col_off = (lane & 16) ? 8 : 0;
 #endif
     #pragma unroll
     for (int ki = 0; ki < 4; ++ki) {
         #pragma unroll
-        for (int dt = 0; dt < 16; ++dt) {
-            uint32_t vb[2];
+        for (int dp = 0; dp < 8; ++dp) {
+            uint32_t vb0[2], vb1[2];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const int vr = ki * 16 + ld_v_row_off;
-            mg_ldmatrix_x2_trans(vb[0], vb[1], &sh_v[vr][mg_swiz128_col(vr, dt * 8)]);
+            mg_ldmatrix_x4_trans(
+                vb0[0], vb0[1], vb1[0], vb1[1],
+                &sh_v[vr][mg_swiz128_col(vr, dp * 16 + ld_v_col_off)]);
 #else
-            const int d = dt * 8 + group;
             const int r_base = ki * 16 + tid_g * 2;
-            uint16_t v0, v1, v2, v3;
-            __builtin_memcpy(&v0, &sh_v[r_base + 0][mg_swiz128_col(r_base + 0, d)], 2);
-            __builtin_memcpy(&v1, &sh_v[r_base + 1][mg_swiz128_col(r_base + 1, d)], 2);
-            __builtin_memcpy(&v2, &sh_v[r_base + 8][mg_swiz128_col(r_base + 8, d)], 2);
-            __builtin_memcpy(&v3, &sh_v[r_base + 9][mg_swiz128_col(r_base + 9, d)], 2);
-            vb[0] = (uint32_t)v0 | ((uint32_t)v1 << 16);
-            vb[1] = (uint32_t)v2 | ((uint32_t)v3 << 16);
+            const int d0 = (2 * dp + 0) * 8 + group;
+            const int d1 = (2 * dp + 1) * 8 + group;
+            uint16_t u0, u1, u2, u3;
+            __builtin_memcpy(&u0, &sh_v[r_base + 0][mg_swiz128_col(r_base + 0, d0)], 2);
+            __builtin_memcpy(&u1, &sh_v[r_base + 1][mg_swiz128_col(r_base + 1, d0)], 2);
+            __builtin_memcpy(&u2, &sh_v[r_base + 8][mg_swiz128_col(r_base + 8, d0)], 2);
+            __builtin_memcpy(&u3, &sh_v[r_base + 9][mg_swiz128_col(r_base + 9, d0)], 2);
+            vb0[0] = (uint32_t)u0 | ((uint32_t)u1 << 16);
+            vb0[1] = (uint32_t)u2 | ((uint32_t)u3 << 16);
+            __builtin_memcpy(&u0, &sh_v[r_base + 0][mg_swiz128_col(r_base + 0, d1)], 2);
+            __builtin_memcpy(&u1, &sh_v[r_base + 1][mg_swiz128_col(r_base + 1, d1)], 2);
+            __builtin_memcpy(&u2, &sh_v[r_base + 8][mg_swiz128_col(r_base + 8, d1)], 2);
+            __builtin_memcpy(&u3, &sh_v[r_base + 9][mg_swiz128_col(r_base + 9, d1)], 2);
+            vb1[0] = (uint32_t)u0 | ((uint32_t)u1 << 16);
+            vb1[1] = (uint32_t)u2 | ((uint32_t)u3 << 16);
 #endif
-            mg_mma_m16n8k16_bf16(o_acc[dt], pa[ki], vb, o_acc[dt]);
+            mg_mma_m16n8k16_bf16(o_acc[2 * dp + 0], pa[ki], vb0, o_acc[2 * dp + 0]);
+            mg_mma_m16n8k16_bf16(o_acc[2 * dp + 1], pa[ki], vb1, o_acc[2 * dp + 1]);
         }
     }
 }
@@ -10320,7 +10361,8 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_prefill_fa2_v2_kernel(
     int M_pad,
     int M_s_pad,
     int gate_row_stride = 0,
-    float gate_scale = 1.0f) {
+    float gate_scale = 1.0f,
+    int q_row_stride = 0) {
     constexpr int BQ = 64;
     constexpr int BK = 64;
     constexpr int HD = 128;
@@ -10360,6 +10402,7 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_prefill_fa2_v2_kernel(
 
     // Prologue: load Q[q_base..q_base+63] into sh_k0 (XOR-swizzled), then permanently into q_reg[8][4].
     {
+        const size_t q_stride = (q_row_stride > 0) ? (size_t)q_row_stride : ((size_t)Hq * (size_t)HD);
         const int r0 = threadIdx.x >> 4;
         const int c8 = (threadIdx.x & 15) << 3;
         #pragma unroll
@@ -10367,7 +10410,7 @@ __global__ __launch_bounds__(128, 2) void mg_attn_gated_prefill_fa2_v2_kernel(
             const int r = s * 8 + r0;
             const int qt = q_base + r;
             if (qt < real_T) {
-                const size_t q_off = ((size_t)qt * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)c8;
+                const size_t q_off = (size_t)qt * q_stride + (size_t)h * (size_t)HD + (size_t)c8;
                 mg_cp_async_cg_16(&sh_k0[r][mg_swiz128_col(r, c8)], q + q_off);
             } else {
                 *reinterpret_cast<uint4*>(&sh_k0[r][mg_swiz128_col(r, c8)]) =
@@ -11856,14 +11899,16 @@ void launch_mg_attn_gated(
     int M_s_pad,
     int fa2_v2_mode,
     int gate_row_stride,
-    float gate_scale) {
+    float gate_scale,
+    int q_row_stride) {
     if (T <= 0) return;
     const bool fuse_nvfp4 = (out_fp4 != nullptr && out_sc_swiz != nullptr &&
                              M_pad >= T && M_s_pad >= M_pad && (M_s_pad & 127) == 0 &&
                              ((Hq * HD) & 63) == 0);
     const bool use_strided_gate = (gate_row_stride > 0 && gate_row_stride != Hq * HD) || (gate_scale != 1.0f);
+    const bool use_strided_q = (q_row_stride > 0 && q_row_stride != Hq * HD);
     const bool use_fa2_v2 = (fa2_v2_mode > 0 && T > 384);
-    const bool use_fast_or_v2 = prefill_fast || fuse_nvfp4 || use_fa2_v2 || use_strided_gate;
+    const bool use_fast_or_v2 = prefill_fast || fuse_nvfp4 || use_fa2_v2 || use_strided_gate || use_strided_q;
     if (T >= 32 && HD == 128 && (d_start_pos == nullptr || use_fast_or_v2)) {
         if (use_fa2_v2) {
             launch_mg_init_v3_carveout();
@@ -11873,30 +11918,30 @@ void launch_mg_attn_gated(
                 mg_attn_gated_prefill_fa2_v2_kernel<true><<<grid, dim3(128), kFa2V2SmemBytes, stream>>>(
                     q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                     d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                    out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale);
+                    out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale, q_row_stride);
             } else {
                 dim3 grid(Hq, (T + 63) / 64);
                 mg_attn_gated_prefill_fa2_v2_kernel<false><<<grid, dim3(128), kFa2V2SmemBytes, stream>>>(
                     q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                     d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                    nullptr, nullptr, 0, 0, gate_row_stride, gate_scale);
+                    nullptr, nullptr, 0, 0, gate_row_stride, gate_scale, q_row_stride);
             }
             return;
         }
-        if (prefill_fast || fuse_nvfp4 || use_strided_gate) {
+        if (prefill_fast || fuse_nvfp4 || use_strided_gate || use_strided_q) {
             if (T <= 384) {
                 if (fuse_nvfp4) {
                     dim3 grid(Hq, M_s_pad / 32);
                     mg_attn_gated_prefill_fast_tc_kernel<32, true><<<grid, dim3(64), 0, stream>>>(
                         q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                         d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                        out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale);
+                        out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale, q_row_stride);
                 } else {
                     dim3 grid(Hq, (T + 31) / 32);
                     mg_attn_gated_prefill_fast_tc_kernel<32, false><<<grid, dim3(64), 0, stream>>>(
                         q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                         d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                        nullptr, nullptr, 0, 0, gate_row_stride, gate_scale);
+                        nullptr, nullptr, 0, 0, gate_row_stride, gate_scale, q_row_stride);
                 }
             } else {
                 launch_mg_init_v3_carveout();
@@ -11905,13 +11950,13 @@ void launch_mg_attn_gated(
                     mg_attn_gated_prefill_fast_tc_kernel<64, true><<<grid, dim3(128), 0, stream>>>(
                         q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                         d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                        out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale);
+                        out_fp4, out_sc_swiz, M_pad, M_s_pad, gate_row_stride, gate_scale, q_row_stride);
                 } else {
                     dim3 grid(Hq, (T + 63) / 64);
                     mg_attn_gated_prefill_fast_tc_kernel<64, false><<<grid, dim3(128), 0, stream>>>(
                         q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
                         d_real_T, T, Hq, Hkv, kv_cap, sliding_window,
-                        nullptr, nullptr, 0, 0, gate_row_stride, gate_scale);
+                        nullptr, nullptr, 0, 0, gate_row_stride, gate_scale, q_row_stride);
                 }
             }
             return;
@@ -15858,19 +15903,35 @@ __global__ void mg_split_qkvg_scale_bf16_kernel(
     *reinterpret_cast<uint4*>(dst + (size_t)t * (size_t)dst_N + (size_t)dst_col) = out_v;
 }
 
+// Zero-stack-frame high-precision sin/cos for RoPE (avoids libdevice Payne-Hanek
+// __nv_trig_reduction_slowpathf 32B stack frame). 3-part Cody-Waite reduction mod 2*pi
+// preserves full FP32 precision up to |a| < 205,887 (~200K context), then hardware __sincosf.
+__device__ __forceinline__ void mg_rope_sincos_nostack(float a, float& s, float& c) {
+    constexpr float kInvTwoPi = 0.15915494309189533577f;
+    constexpr float kTwoPiC1  = 6.28125f;                // 0x40c90000 (9 sig bits)
+    constexpr float kTwoPiC2  = 1.93500518798828125e-3f; // 0x3afda000 (9 sig bits)
+    constexpr float kTwoPiC3  = 3.019916050561733e-7f;   // 0x34a22169 (2*pi - C1 - C2)
+    const float k = rintf(a * kInvTwoPi);
+    const float r = fmaf(-k, kTwoPiC3, fmaf(-k, kTwoPiC2, fmaf(-k, kTwoPiC1, a)));
+    __sincosf(r, &s, &c);
+}
+
 // ============================================================================
-// L3 / L5 Fused QKVG Epilogue: unpack + per-projection scale + QK-norm + RoPE + KV write
+// L3 / L5 / L6d Fused QKVG Epilogue: unpack + per-projection scale + QK-norm + RoPE + KV write
 // Reads contiguous [T, (2*Hq + 2*Hkv)*128] output of fused W_qkvg (or [T, 2*Hkv*128] when Hq==0
-// for Layer-51 M=1 fused KV-only!) directly into contiguous d_q, d_gate, k_cache, v_cache.
-// 1 warp per head (4 warps/CTA = 128 threads), zero SMEM, zero __syncthreads, CUDA Graph safe.
+// for Layer-51 M=1 fused KV-only!) directly into q_out (contiguous or in-place strided with
+// q_out_row_stride = N_qkvg), optional gate_out, k_cache, v_cache.
+// 1 warp per head (4 warps/CTA = 128 threads), zero SMEM, zero __syncthreads, 0 B stack frame,
+// coalesced 128B/warp uint32_t loads/stores, CUDA Graph safe.
+// NOTE: qkvg_in and q_out intentionally omit __restrict__ so in-place q_out == qkvg_in is legal.
 // ============================================================================
 __global__ void mg_qk_norm_rope_kv_write_qkvg_kernel(
-    const __nv_bfloat16* __restrict__ qkvg_in,
+    const __nv_bfloat16* qkvg_in,
     float scale_q,
     float scale_k,
     float scale_v,
     float scale_g,
-    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* q_out,
     __nv_bfloat16* __restrict__ gate_out,
     __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache,
@@ -15884,7 +15945,8 @@ __global__ void mg_qk_norm_rope_kv_write_qkvg_kernel(
     float eps,
     float qk_scale_factor,
     const float* __restrict__ d_inv_freq,
-    const int32_t* __restrict__ d_real_T) {
+    const int32_t* __restrict__ d_real_T,
+    int q_out_row_stride) {
     constexpr int HD = 128;
     const int real_T = d_real_T ? *d_real_T : T;
     const int t = blockIdx.y;
@@ -15928,8 +15990,9 @@ __global__ void mg_qk_norm_rope_kv_write_qkvg_kernel(
     float in_scale = 1.0f;
     float out_scale = 1.0f;
     if (h < Hq) {
+        const size_t q_stride = (q_out_row_stride > 0) ? (size_t)q_out_row_stride : (size_t)Qdim;
         src = row + (size_t)h * (size_t)HD;
-        dst = q_out + ((size_t)t * (size_t)Hq + (size_t)h) * (size_t)HD;
+        dst = q_out + (size_t)t * q_stride + (size_t)h * (size_t)HD;
         in_scale = scale_q;
         out_scale = qk_scale_factor;
     } else {
@@ -15956,10 +16019,15 @@ __global__ void mg_qk_norm_rope_kv_write_qkvg_kernel(
         out_scale = 1.0f;
     }
 
-    float v0 = mg_bf2f(src[lane + 0]);
-    float v1 = mg_bf2f(src[lane + 32]);
-    float v2 = mg_bf2f(src[lane + 64]);
-    float v3 = mg_bf2f(src[lane + 96]);
+    // Coalesced 128B/warp loads: lane owns (2*lane, 2*lane+1) and (64+2*lane, 64+2*lane+1).
+    const uint32_t lo_u32 = reinterpret_cast<const uint32_t*>(src)[lane];
+    const uint32_t hi_u32 = reinterpret_cast<const uint32_t*>(src)[lane + 32];
+    const float2 flo = mg_bf16x2_u32_to_f32x2(lo_u32);
+    const float2 fhi = mg_bf16x2_u32_to_f32x2(hi_u32);
+    float v0 = flo.x;
+    float v1 = flo.y;
+    float v2 = fhi.x;
+    float v3 = fhi.y;
     if (in_scale != 1.0f) {
         v0 *= in_scale;
         v1 *= in_scale;
@@ -15979,29 +16047,32 @@ __global__ void mg_qk_norm_rope_kv_write_qkvg_kernel(
     v3 *= inv_rms;
 
     if (rope_theta > 0.0f) {
-        const float f0 = d_inv_freq
-                             ? ((float)pos * d_inv_freq[lane])
-                             : ((float)pos / powf(rope_theta, (float)(2 * lane) * (1.0f / 128.0f)));
-        const float f1 = d_inv_freq
-                             ? ((float)pos * d_inv_freq[lane + 32])
-                             : ((float)pos / powf(rope_theta, (float)(2 * (lane + 32)) * (1.0f / 128.0f)));
+        float f0, f1;
+        if (d_inv_freq) {
+            const float2 inv2 = reinterpret_cast<const float2*>(d_inv_freq)[lane];
+            f0 = (float)pos * inv2.x;
+            f1 = (float)pos * inv2.y;
+        } else {
+            const float log2_theta = log2f(rope_theta);
+            f0 = (float)pos * exp2f(-((float)(4 * lane) * (1.0f / 128.0f)) * log2_theta);
+            f1 = (float)pos * exp2f(-((float)(4 * lane + 2) * (1.0f / 128.0f)) * log2_theta);
+        }
         float s0, c0, s1, c1;
-        sincosf(f0, &s0, &c0);
-        sincosf(f1, &s1, &c1);
-        const float r0 = v0 * c0 - v2 * s0;
-        const float r2 = v2 * c0 + v0 * s0;
-        const float r1 = v1 * c1 - v3 * s1;
-        const float r3 = v3 * c1 + v1 * s1;
+        mg_rope_sincos_nostack(f0, s0, c0);
+        mg_rope_sincos_nostack(f1, s1, c1);
+        const float r0 = fmaf(v0, c0, -v2 * s0);
+        const float r2 = fmaf(v2, c0, v0 * s0);
+        const float r1 = fmaf(v1, c1, -v3 * s1);
+        const float r3 = fmaf(v3, c1, v1 * s1);
         v0 = r0;
         v1 = r1;
         v2 = r2;
         v3 = r3;
     }
 
-    dst[lane + 0] = mg_f2bf(v0);
-    dst[lane + 32] = mg_f2bf(v1);
-    dst[lane + 64] = mg_f2bf(v2);
-    dst[lane + 96] = mg_f2bf(v3);
+    // Coalesced 128B/warp stores (safe in-place when dst == src: each lane writes its own 2 uint32_t).
+    reinterpret_cast<uint32_t*>(dst)[lane] = mg_pack_bf16x2(v0, v1);
+    reinterpret_cast<uint32_t*>(dst)[lane + 32] = mg_pack_bf16x2(v2, v3);
 }
 
 }  // namespace
@@ -16133,7 +16204,8 @@ void launch_mg_qk_norm_rope_kv_write_qkvg(
     float qk_scale_factor,
     cudaStream_t stream,
     const float* d_inv_freq,
-    const int32_t* d_real_T) {
+    const int32_t* d_real_T,
+    int q_out_row_stride) {
     if (T <= 0 || HD != 128 || (Hq == 0 && Hkv == 0)) return;
     const int total_h = (gate_out != nullptr) ? (2 * Hq + Hkv) : (Hq + Hkv);
     dim3 grid((total_h + 3) / 4, T);
@@ -16141,7 +16213,7 @@ void launch_mg_qk_norm_rope_kv_write_qkvg(
         qkvg_in, scale_q, scale_k, scale_v, scale_g,
         q_out, gate_out, k_cache, v_cache,
         d_start_pos, start_pos_fallback, T, Hq, Hkv, kv_cap,
-        rope_theta, eps, qk_scale_factor, d_inv_freq, d_real_T);
+        rope_theta, eps, qk_scale_factor, d_inv_freq, d_real_T, q_out_row_stride);
 }
 
 }
