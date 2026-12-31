@@ -2756,7 +2756,14 @@ void MuseGlimmerModel::linear_proj_nvfp4_lt(
         last_b_scale_ptr_ = b_sc;
     }
 
-    const Fp4LtPlan& plan = ensure_fp4_lt_plan(M_pad, eff_N, W.K, W.sc_swiz, b_sc, W.fp4, b_fp4, C);
+    // On multi-slot serving (max_slots > 1), dynamic batch_prefill T_total varies continuously;
+    // avoid live synchronous cuBLASLt autotune stalls on arbitrary unseen M_pad shapes.
+    const bool allow_live_autotune = (max_slots == 1);
+    const Fp4LtPlan& plan = ensure_fp4_lt_plan(
+        M_pad, eff_N, W.K, W.sc_swiz, b_sc,
+        allow_live_autotune ? static_cast<const void*>(W.fp4) : nullptr,
+        allow_live_autotune ? static_cast<const void*>(b_fp4) : nullptr,
+        allow_live_autotune ? static_cast<void*>(C) : nullptr);
     const float alpha = W.global_scale;
     const float beta = 0.0f;
     MG_CHECK_CUBLAS(cublasLtMatmul(
@@ -3376,7 +3383,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                                     !all_logits && use_nvfp4_tc_prefill &&
                                     lw.mlp_gate_proj.sc_swiz && lw.mlp_up_proj.sc_swiz && lw.mlp_down_proj.sc_swiz);
         const bool use_ffn_w4a4_layer =
-            !use_mlp_nvfp4 &&
+            !use_mlp_nvfp4 && !all_logits &&
             muse_glimmer_ffn_w4a4_tc_eligible(use_ffn_w4a4_tc, has_sm120_tc, T, D, I) &&
             d_ffn_x_fp4 != nullptr && d_ffn_x_sc != nullptr &&
             d_ffn_act_fp4 != nullptr && d_ffn_act_sc != nullptr;
