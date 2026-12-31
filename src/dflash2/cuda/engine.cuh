@@ -76,6 +76,8 @@ struct DFlash2CudaLoadOptions {
     int default_hot_vocab = 65536;
     int tp_size = 1;
     int tp_rank = 0;
+    bool use_fast_commit = false;
+    bool use_rope_lut = false;
 };
 
 class DFlash2CudaEngine {
@@ -98,7 +100,11 @@ public:
     int max_graph_block = 16;
     bool use_tensor_op_cublas = false;
     bool use_cuda_graph = true;
+    bool use_fast_commit = false;
+    bool use_commit_graph = false;
+    bool use_rope_lut = false;
     bool loaded = false;
+    float* d_rope_inv_freq = nullptr;
 
     __nv_bfloat16* df2_fc = nullptr;
     __nv_bfloat16* df2_hidden_norm = nullptr;
@@ -144,18 +150,32 @@ public:
     int32_t* d_top_i = nullptr;
     int32_t* d_anchor_tok = nullptr;
     int32_t* d_anchor_pos = nullptr;
+    int32_t* d_commit_pos = nullptr;
     int32_t* d_draft_tok = nullptr;
     DFlash2SelectParams* d_sel_params = nullptr;
     DraftTokenDist* d_q_out = nullptr;
     DFlash2TreeResult* d_tree_out = nullptr;
 
+    int32_t* h_commit_pos_pin = nullptr;
+    std::vector<uint32_t> commit_pos_ring_seq;
+    int32_t* h_anchor_tok_pin = nullptr;
+    int32_t* h_anchor_pos_pin = nullptr;
+    DFlash2SelectParams* h_sel_params_pin = nullptr;
+    int32_t* h_draft_tok_pin = nullptr;
+    DraftTokenDist* h_q_out_pin = nullptr;
+
     std::vector<std::array<cudaGraphExec_t, 17>> draft_graphs;
     std::vector<std::array<cudaGraphExec_t, 256>> draft_tree_graphs;
+    std::vector<std::array<cudaGraphExec_t, 17>> commit_graphs;
+    std::vector<std::array<const __nv_bfloat16*, 17>> commit_graph_aux_taps;
+    std::vector<std::array<int, 17>> commit_graph_aux_stride;
     std::vector<void*> allocs;
+    std::vector<void*> pinned_allocs;
 
     ~DFlash2CudaEngine();
 
     void* gpu_alloc(size_t bytes);
+    void* host_pinned_alloc(size_t bytes);
     __nv_bfloat16* load_bf16(const std::string& name);
     __nv_bfloat16* load_bf16_rows(const std::string& name, int row_start, int row_count, int cols);
     __nv_bfloat16* load_bf16_cols(const std::string& name, int rows, int full_cols, int col_start, int col_count);

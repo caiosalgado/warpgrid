@@ -124,3 +124,50 @@ python3 -m bench.run_quality --box dgx-spark-tp2 --model DeepSeek-V4.1-Flash --q
 - `make bench-check`: validates every result file and fails if either document differs from a fresh render.
   CI runs both (`.github/workflows/bench.yml`).
 - `make bench-pr`: runs `python3 -m bench.pr_check` against a live server (`URL`, `PROFILE`, `LABEL`, `OUT`, `BASELINE`, `REGRESSION_PCT`).
+
+### Muse-Glimmer CUDA batch sampling experiment
+
+Set `WARPGRID_MG_RADIX_SAMPLER=1` before starting the server to try the
+experimental sampler for multi-row batches on a single GPU. The default,
+single-row dispatch, tensor parallelism and pipeline parallelism are unchanged.
+Ambiguous rows use the CPU reference with the same random draw.
+
+Use `WARPGRID_MG_SAMPLER_STATS=1` on both arms and shut the server down
+gracefully. The final stderr line reports positive-temperature rows sent to
+the batch GPU sampler, rows sent to its radix variant and rows replayed on
+the host. These counts exclude direct CPU sampling and include warmup.
+Hold model, binary, request order, seeds and server flags constant across
+an OFF/ON/ON/OFF comparison. Check output parity before interpreting speed.
+
+Run `make tests/test_muse_glimmer_batch_sampler_exact` and then
+`./tests/test_muse_glimmer_batch_sampler_exact` on CUDA. The microbenchmark
+times GPU work alone. CPU replays must be measured separately or via HTTP.
+
+### Muse-Glimmer short prompt prefill experiment
+
+Set `WARPGRID_MG_BATCH_PREFILL=exact` to reuse weight dequantization across
+eligible text requests on one CUDA GPU. The server keeps individual prompts
+on the usual path if they need images, grammar constraints, penalties or log
+probabilities. The experiment requires multiple slots, no pipeline or tensor
+parallelism, no DFlash2, no KVQSA and no INT2 KV. Both experiments default off.
+
+Add `WARPGRID_MG_PREFILL_BF16_PACK=1` to group MLP gate and up projections
+when every segment is contiguous and has 128–255 tokens. The shutdown summary
+counts actual packed projections. GEMM rounding can depend on the GPU and
+cuBLAS version. Verify with `make tests/test_muse_glimmer_batch_prefill_model_ab`
+and `./tests/test_muse_glimmer_batch_prefill_model_ab --model MODEL_DIR`
+before timing. Compare serial and grouped prefill with identical sampler
+settings and check TTFT and outputs independently.
+
+For a cold-request control, set `WARPGRID_MG_COLD_SLOTS=1` on Muse CUDA.
+It discards reusable prefix metadata on slot release, including draft state.
+It does not erase device memory. Check reported cached counts on every request.
+The separate `--no-prefix-cache` switch controls the radix pool and snapshots.
+
+`WARPGRID_MG_BATCH_PREFILL=nvfp4` is an approximate experiment for contiguous
+groups of two or more 128–255 token segments. It uses the existing cuBLASLt
+projections with quantized activations, keeping attention and KV per slot.
+Unsupported layers retain per-slot projections. The BF16 packing flag applies
+only to exact mode. Check the shutdown counter `nvfp4_layers` and compare
+quality separately. The CUDA model test measures logit drift and checks
+isolation by changing one sequence while holding the second fixed.

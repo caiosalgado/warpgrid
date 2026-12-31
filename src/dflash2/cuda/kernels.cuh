@@ -79,7 +79,8 @@ void launch_head_norm_rope(
     float theta,
     float eps,
     int use_rope,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr);
 
 void launch_head_norm_rope_batch(
     __nv_bfloat16* x,
@@ -91,7 +92,8 @@ void launch_head_norm_rope_batch(
     float theta,
     float eps,
     int use_rope,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr);
 
 void launch_store_ring_kv(
     const __nv_bfloat16* k_in,
@@ -100,6 +102,17 @@ void launch_store_ring_kv(
     __nv_bfloat16* v_cache,
     int T,
     int start_pos,
+    int cap,
+    int kv_dim,
+    cudaStream_t stream);
+
+void launch_store_ring_kv_devpos(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int T,
+    const int32_t* d_start_pos,
     int cap,
     int kv_dim,
     cudaStream_t stream);

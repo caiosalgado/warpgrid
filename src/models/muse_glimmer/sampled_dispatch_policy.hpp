@@ -13,6 +13,17 @@ inline bool mg_should_bypass_b1_stochastic_to_t1_cpu(
     return (B == 1) && (tp_size == 1) && !pp_enabled && (temp0 > 0.0f);
 }
 
+inline bool mg_use_radix_batch(bool enabled, int batch, int tp_size, bool pp_enabled) {
+    return enabled && batch > 1 && tp_size == 1 && !pp_enabled;
+}
+
+inline bool mg_can_gpu_batch_prefill_sample(
+    bool radix_sampler, int K, int max_batch_rows, int max_slots,
+    int tp_size, bool pp_enabled) {
+    return radix_sampler && K >= 2 && K <= max_batch_rows && K <= max_slots &&
+           tp_size == 1 && !pp_enabled;
+}
+
 inline bool mg_should_use_gpu_batch_sampler(
     int B, int tp_size, bool pp_enabled,
     int max_slots, float temp0) {

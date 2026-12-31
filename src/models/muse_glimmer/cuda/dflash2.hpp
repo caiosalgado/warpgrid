@@ -63,6 +63,17 @@ public:
     int max_slots = 4;
     bool loaded = false;
     bool use_cuda_graph = true;
+    int coal256_pipe_mode = 0;
+    bool use_coal256_v2 = false;
+    bool use_coal256_v3 = false;
+    bool use_gate_up_sk2 = false;
+    bool use_verify_fast_epilogue = false;
+    bool use_df2_tc_attn = false;
+    bool use_full_vocab = false;
+    bool use_splitv_topk16 = false;
+    bool use_select_par = false;
+    bool use_fix_swa = false;
+    bool use_fast_commit = false;
 
     std::vector<int> target_layer_ids = {1, 13, 25, 37, 49};
 
@@ -75,7 +86,16 @@ public:
     __nv_bfloat16* d_dequant_scratch = nullptr;
     __nv_bfloat16* d_mlp_act = nullptr;
     float* d_logits_f32 = nullptr;
+    float* d_topk_part_v = nullptr;
+    int32_t* d_topk_part_i = nullptr;
+    int topk_part_max_rows = 0;
     float* d_tc_splitk_scratch = nullptr;
+    size_t tc_splitk_scratch_floats = 0;
+    float* d_gate_up_splitk = nullptr;
+    size_t gate_up_splitk_floats = 0;
+    __half* d_a_half_scaled = nullptr;
+    __half* d_mlp_half_scaled = nullptr;
+    int max_a_half_k_ = 0;
 
     ~MuseGlimmerDFlash2() = default;
 
@@ -94,7 +114,8 @@ public:
               cudaStream_t shared_stream,
               int max_ctx_chunk,
               int n_slots,
-              const std::string& tokenizer_json_path);
+              const std::string& tokenizer_json_path,
+              int max_seq_len = 32768);
 
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
@@ -103,7 +124,8 @@ public:
 
 private:
     MuseGlimmerDf2Nvfp4 load_nvfp4(SafetensorsFile& st, const std::string& prefix, int N, int K);
-    void nvfp4_linear(const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st);
+    void nvfp4_linear(const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st,
+                      const __half* pre_scaled_x = nullptr, int max_split_k = 4);
 };
 
 }

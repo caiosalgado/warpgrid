@@ -828,6 +828,7 @@ __device__ __forceinline__ double df2_keyed_uniform01(uint64_t seed, uint32_t po
     return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
 }
 
+template <bool PARALLEL_K = false>
 __device__ __forceinline__ void dflash2_select_path_body(
     int32_t anchor_tok,
     const float* __restrict__ top_vals,
@@ -856,21 +857,60 @@ __device__ __forceinline__ void dflash2_select_path_body(
     const uint64_t keyed_seed = sel_params ? sel_params->keyed_seed : 0ULL;
     const uint32_t keyed_base_pos = sel_params ? sel_params->keyed_base_pos : 0u;
 
+    __shared__ float s_warp[16][8];
+    const int lane = r & 31;
+    const int wid = r >> 5;
     for (int pos = 0; pos < nd; ++pos) {
         int32_t pred = s_pred;
         float pv = (r < rank)
             ? (__bfloat162float(pred_cb[(int64_t)pred * rank + r]) * __bfloat162float(h_sel[(int64_t)pos * rank + r]))
             : 0.0f;
-        for (int k = 0; k < 16; ++k) {
-            int32_t cid = top_ids[pos * 16 + k];
-            float prod = (r < rank) ? (pv * __bfloat162float(succ_cb[(int64_t)cid * rank + r])) : 0.0f;
-            float corr = ds_block_sum(prod);
-            if (r == 0) {
-                float raw = top_vals[pos * 16 + k] + corr;
-                s_scores[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
-                s_cids[k] = cid;
+        if constexpr (PARALLEL_K) {
+            if (blockDim.x == 256) {
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    int32_t cid = top_ids[pos * 16 + k];
+                    float prod = (r < rank) ? (pv * __bfloat162float(succ_cb[(int64_t)cid * rank + r])) : 0.0f;
+                    float wsum = ds_warp_sum(prod);
+                    if (lane == 0) s_warp[k][wid] = wsum;
+                }
+                __syncthreads();
+                if (r < 16) {
+                    // Bit-exact match with ds_block_sum (wg_warp_reduce_sum_down over 8 warps),
+                    // including trailing +0.0f so -0.0f flushes to +0.0f just like off=16 shuffle.
+                    const float w0 = s_warp[r][0], w1 = s_warp[r][1], w2 = s_warp[r][2], w3 = s_warp[r][3];
+                    const float w4 = s_warp[r][4], w5 = s_warp[r][5], w6 = s_warp[r][6], w7 = s_warp[r][7];
+                    const float corr = (((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7))) + 0.0f;
+                    const float raw = top_vals[pos * 16 + r] + corr;
+                    s_scores[r] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    s_cids[r] = top_ids[pos * 16 + r];
+                }
+                __syncthreads();
+            } else {
+                for (int k = 0; k < 16; ++k) {
+                    int32_t cid = top_ids[pos * 16 + k];
+                    float prod = (r < rank) ? (pv * __bfloat162float(succ_cb[(int64_t)cid * rank + r])) : 0.0f;
+                    float corr = ds_block_sum(prod);
+                    if (r == 0) {
+                        float raw = top_vals[pos * 16 + k] + corr;
+                        s_scores[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                        s_cids[k] = cid;
+                    }
+                    __syncthreads();
+                }
             }
-            __syncthreads();
+        } else {
+            for (int k = 0; k < 16; ++k) {
+                int32_t cid = top_ids[pos * 16 + k];
+                float prod = (r < rank) ? (pv * __bfloat162float(succ_cb[(int64_t)cid * rank + r])) : 0.0f;
+                float corr = ds_block_sum(prod);
+                if (r == 0) {
+                    float raw = top_vals[pos * 16 + k] + corr;
+                    s_scores[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    s_cids[k] = cid;
+                }
+                __syncthreads();
+            }
         }
         if (r == 0) {
             float pre_conf = 0.0f;
@@ -998,6 +1038,7 @@ __device__ __forceinline__ void dflash2_select_path_body(
     }
 }
 
+template <bool PARALLEL_K = false>
 __global__ void dflash2_select_path_kernel(
     const int32_t* __restrict__ d_anchor_tok,
     const float* __restrict__ top_vals,
@@ -1010,7 +1051,7 @@ __global__ void dflash2_select_path_kernel(
     const DFlash2SelectParams* __restrict__ sel_params,
     DraftTokenDist* __restrict__ out_q)
 {
-    dflash2_select_path_body(
+    dflash2_select_path_body<PARALLEL_K>(
         *d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb,
         out_tok, nd, rank, sel_params, out_q);
 }
@@ -1785,10 +1826,15 @@ void launch_dflash2_select_path(
     const int32_t* d_anchor_tok, const float* top_vals, const int32_t* top_ids,
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
     int32_t* out_tok, int nd, int rank, cudaStream_t stream,
-    const DFlash2SelectParams* sel_params, DraftTokenDist* out_q)
+    const DFlash2SelectParams* sel_params, DraftTokenDist* out_q, bool parallel_k)
 {
-    dflash2_select_path_kernel<<<1, 256, 0, stream>>>(
-        d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb, out_tok, nd, rank, sel_params, out_q);
+    if (parallel_k) {
+        dflash2_select_path_kernel<true><<<1, 256, 0, stream>>>(
+            d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb, out_tok, nd, rank, sel_params, out_q);
+    } else {
+        dflash2_select_path_kernel<false><<<1, 256, 0, stream>>>(
+            d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb, out_tok, nd, rank, sel_params, out_q);
+    }
 }
 
 // ============================================================================

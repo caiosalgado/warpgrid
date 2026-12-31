@@ -136,6 +136,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
+#include "models/muse_glimmer/cuda/prefill_pack.hpp"
 #include "models/muse_glimmer/vision.hpp"
 #if defined(WARPGRID_METAL)
 #if defined(__APPLE__)
@@ -35915,6 +35916,8 @@ int main(int argc, char** argv) {
         check_traits.template operator()<ink::MuseGlimmerModel>();
 #endif
         struct MuseInplaceServerModel : cov::ScriptedModel {
+            bool cold = false;
+            bool retain_inplace_prefix() const { return !cold; }
             std::vector<int> first_prefill_starts;
             std::vector<bool> dspark_committed;
             int max_trunc = 8192;
@@ -35981,6 +35984,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ((int)mm->first_prefill_starts.size(), 2);
         EXPECT_EQ(mm->first_prefill_starts[0], 0);
         EXPECT_TRUE(mm->first_prefill_starts[1] > 500);
+        auto* cold = new MuseInplaceServerModel();
+        cold->cold = true;
+        cold->cfg = mm->cfg;
+        cold->max_slots = mm->max_slots;
+        cold->num_snapshots = 0;
+        cold->max_seq_len = mm->max_seq_len;
+        cold->num_kv_blocks = mm->num_kv_blocks;
+        cold->max_batch_tokens = mm->max_batch_tokens;
+        cold->draft_k = mm->draft_k;
+        const int cold_port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*cold, *fx.tok, "muse-cold-test", p);
+        });
+        EXPECT_TRUE(cold_port > 0);
+        for (const auto& body : {body1, body2}) {
+            auto response = cov::http_req(cold_port, "POST", "/v1/chat/completions", body);
+            EXPECT_EQ(response.status, 200);
+        }
+        EXPECT_EQ((int)cold->first_prefill_starts.size(), 2);
+        EXPECT_EQ(cold->first_prefill_starts.at(0), 0);
+        EXPECT_EQ(cold->first_prefill_starts.at(1), 0);
         EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
         EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
 
@@ -45151,6 +45174,14 @@ int main(int argc, char** argv) {
         }
     });
 
+    run_test("muse_glimmer_radix_sampler_requires_single_gpu_batch_opt_in", []() {
+        EXPECT_TRUE(ink::mg_use_radix_batch(true, 2, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(false, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 1, 1, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 8, 2, false));
+        EXPECT_TRUE(!ink::mg_use_radix_batch(true, 8, 1, true));
+    });
+
     run_test("muse_glimmer_b1_sampled_dispatch_and_rng_dry_transitions", []() {
         // 1. Dispatch predicate matrix: ONLY B==1 && temp>0 && tp_size==1 && !pp_enabled bypasses to T=1 CPU.
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 1.0f));
@@ -47634,6 +47665,301 @@ int main(int argc, char** argv) {
         EXPECT_EQ(sum, 15);
     });
 #endif
+    run_test("muse_glimmer_batch_prefill_request_admission", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        EXPECT_TRUE(Policy::eligible(false, false, false));
+        EXPECT_TRUE(!Policy::eligible(true, false, false));
+        EXPECT_TRUE(!Policy::eligible(false, true, false));
+        EXPECT_TRUE(!Policy::eligible(false, false, true));
+    });
+
+    run_test("muse_glimmer_batch_prefill_lt_padding", []() {
+        for (int rows : {1, 154, 255, 256, 272, 2048})
+            EXPECT_TRUE(ink::mg_prefill_slice_supported(rows));
+        for (int rows : {-1, 0, 257, 1791, 2047})
+            EXPECT_TRUE(!ink::mg_prefill_slice_supported(rows));
+    });
+
+    run_test("muse_glimmer_batch_prefill_cache_types", []() {
+        EXPECT_TRUE(ink::mg_prefill_cache_supported(false, false));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, false));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(false, true));
+        EXPECT_TRUE(!ink::mg_prefill_cache_supported(true, true));
+    });
+
+    run_test("muse_glimmer_resident_prefill_budget", []() {
+        using ink::mg_resident_bytes;
+        constexpr auto free_bytes = 90ull << 30;
+        EXPECT_TRUE(!mg_resident_bytes(nullptr, free_bytes));
+        for (auto invalid : {"", "0", "-1", " 2", "1g", "61441", "9999999999999"})
+            EXPECT_TRUE(!mg_resident_bytes(invalid, free_bytes));
+        EXPECT_TRUE(!mg_resident_bytes("512", 8ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("512", free_bytes) == (512ull << 20));
+        EXPECT_TRUE(mg_resident_bytes("61440", free_bytes) == (60ull << 30));
+        EXPECT_TRUE(mg_resident_bytes("61440", 9ull << 30) == (1ull << 30));
+    });
+
+    run_test("muse_glimmer_nvfp4_pack_opt_in", []() {
+        constexpr int starts[]{0, 128}, rows[]{128, 255}, short_rows[]{128, 127};
+        using ink::mg_can_pack_nvfp4;
+        EXPECT_TRUE(mg_can_pack_nvfp4(true, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(false, true, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, false, true, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, false, starts, rows, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, rows, 1, 128));
+        EXPECT_TRUE(!mg_can_pack_nvfp4(true, true, true, starts, short_rows, 2, 255));
+    });
+    run_test("muse_glimmer_nvfp4_ffn_pack_and_prefill_sampled_policy", []() {
+        using Mode = ink::MgBatchPrefillMode;
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode(nullptr)), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("0")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("bogus")), static_cast<int>(Mode::Off));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("1")), static_cast<int>(Mode::Exact));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("exact")), static_cast<int>(Mode::Exact));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("nvfp4")), static_cast<int>(Mode::PackedNvfp4));
+        EXPECT_EQ(static_cast<int>(ink::mg_parse_batch_prefill_mode("nvfp4_ffn")), static_cast<int>(Mode::Nvfp4Ffn));
+
+        // Slice cap relaxed ONLY for Nvfp4Ffn; Exact and PackedNvfp4 retain 16-row guard >= 256
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(300, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(17, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(0, Mode::Nvfp4Ffn));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(300, Mode::Exact));
+        EXPECT_TRUE(!ink::mg_prefill_slice_supported_mode(300, Mode::PackedNvfp4));
+        EXPECT_TRUE(ink::mg_prefill_slice_supported_mode(272, Mode::PackedNvfp4));
+
+        // Hybrid FFN-only pack accepts short (<128) and long (>=256, non-mult-of-16) partitions
+        constexpr int starts[]{0, 37, 337};
+        constexpr int lens[]{37, 300, 189};
+        EXPECT_TRUE(ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(false, true, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, false, starts, lens, 3, 526));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 1, 37));
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, starts, lens, 3, 525));
+        constexpr int bad_offs[]{0, 38, 337};
+        EXPECT_TRUE(!ink::mg_can_pack_nvfp4_ffn(true, true, bad_offs, lens, 3, 526));
+
+        // GPU batch prefill radix sampling dispatch policy (opt-in default-OFF)
+        EXPECT_TRUE(ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 1, false));
+        EXPECT_TRUE(ink::mg_can_gpu_batch_prefill_sample(true, 2, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(false, 16, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 1, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 17, 16, 16, 1, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 2, false));
+        EXPECT_TRUE(!ink::mg_can_gpu_batch_prefill_sample(true, 16, 16, 16, 1, true));
+
+        // Server compat fallback & active path for try_forward_batch_prefill_sampled_compat
+        struct NoSampledModel {};
+        NoSampledModel ns;
+        const int32_t toks[4] = {1, 2, 3, 4};
+        const int offs[2] = {0, 2}, lens2[2] = {2, 2}, slots[2] = {0, 1}, starts2[2] = {0, 0};
+        const float temps[2] = {1.0f, 1.0f}, top_ps[2] = {0.95f, 0.95f}, min_ps[2] = {0.0f, 0.0f};
+        const int top_ks[2] = {64, 64};
+        std::mt19937 g0(11), g1(22);
+        std::mt19937* rngs[2] = {&g0, &g1};
+        int32_t out_toks[2] = {-1, -1};
+        EXPECT_TRUE(!ink::try_forward_batch_prefill_sampled_compat(
+            ns, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+
+        struct MockSampledModel {
+            bool enabled = false;
+            int calls = 0;
+            bool forward_batch_prefill_sampled(
+                const int32_t*, const int*, const int*, const int*, const int*, int K, int,
+                const float*, const float*, std::mt19937* const*, int32_t* out,
+                const int*, const float*) {
+                ++calls;
+                if (!enabled) return false;
+                for (int i = 0; i < K; ++i) out[i] = 100 + i;
+                return true;
+            }
+        };
+        MockSampledModel ms;
+        EXPECT_TRUE(!ink::try_forward_batch_prefill_sampled_compat(
+            ms, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+        ms.enabled = true;
+        EXPECT_TRUE(ink::try_forward_batch_prefill_sampled_compat(
+            ms, toks, offs, lens2, slots, starts2, 2, 4, temps, top_ps, rngs, out_toks, top_ks, min_ps));
+        EXPECT_EQ(ms.calls, 2);
+        EXPECT_EQ(out_toks[0], 100);
+        EXPECT_EQ(out_toks[1], 101);
+    });
+    run_test("muse_glimmer_bf16_pack_partition", []() {
+        using ink::mg_can_pack_bf16;
+        constexpr int contiguous[]{0, 128};
+        constexpr int edges[]{128, 255};
+        constexpr int short_slot[]{128, 127};
+        constexpr int long_slot[]{128, 256};
+        constexpr int gap[]{0, 129};
+        constexpr int overlap[]{0, 127};
+        constexpr int shifted[]{1, 129};
+        EXPECT_TRUE(mg_can_pack_bf16(contiguous, edges, 2, 383));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 1, 128));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, short_slot, 2, 255));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, long_slot, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(gap, edges, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(overlap, edges, 2, 382));
+        EXPECT_TRUE(!mg_can_pack_bf16(shifted, edges, 2, 384));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 2, 382));
+        EXPECT_TRUE(!mg_can_pack_bf16(contiguous, edges, 2, 384));
+    });
+    run_test("muse_glimmer_exact_group_budget", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        ink::PrefillStop free(2048, 0, true);
+        ink::PrefillStop limited(2048, 512, true);
+        limited.read(400);
+        for (const char* bad : {"-1", "1", " 512", "512x", "2147483648"}) {
+            const auto off = Policy::parse(bad, "1");
+            EXPECT_EQ(off.cap(2048, free), 2048);
+            EXPECT_TRUE(!off.yield);
+        }
+        EXPECT_EQ(Policy::parse(nullptr, nullptr).tokens, 0);
+        const auto bounded = Policy::parse("672", "0");
+        EXPECT_EQ(bounded.cap(2048, free), 672);
+        EXPECT_EQ(bounded.cap(256, free), 256);
+        EXPECT_EQ(bounded.cap(2048, limited), 112);
+        EXPECT_EQ(Policy::parse(nullptr, nullptr).cap(2048, limited), 112);
+        EXPECT_EQ(free.short_prompt(), 2048);
+        EXPECT_TRUE(!bounded.should_yield(0, true, true));
+        EXPECT_EQ(Policy::load(42).tokens, 0);
+    });
+    run_test("muse_glimmer_exact_group_decode_yield", []() {
+        using Policy = ink::ExactPrefillPolicy;
+        const auto interleaved = Policy::parse("672", "1");
+        EXPECT_TRUE(interleaved.should_yield(0, true, true));
+        EXPECT_TRUE(!interleaved.should_yield(0, false, true));
+        EXPECT_TRUE(!interleaved.should_yield(0, true, false));
+        EXPECT_TRUE(!interleaved.should_yield(ink::PrefillStop::kMaxWaits, true, true));
+        EXPECT_TRUE(!Policy::parse("672", "10").yield);
+        EXPECT_TRUE(Policy::parse(nullptr, "1").yield);
+        EXPECT_TRUE(Policy::parse("0", "1").yield);
+        EXPECT_TRUE(!Policy::parse("", nullptr).yield);
+    });
+    run_test("muse_glimmer_exact_replenished_pairs", []() {
+        // Three slots, an unread long prompt and two short arrivals with max_tokens=6.
+        // No token limit on Muse. A non-yielding decode burst is NOT prefill progress.
+        const auto policy = ink::ExactPrefillPolicy::parse("384", "1");
+        int waits = 0, yielded_rounds = 0, generated = 0, batches = 0, long_reads = 0;
+        for (int round = 0; round <= ink::PrefillStop::kMaxWaits; ++round) {
+            auto stop = policy.begin_round(2048, 0, generated > 0);
+            if (stop.long_turn_due(waits)) stop.give_long_turn();
+            const int cap = policy.cap(2048, stop);
+            int used = 0, count = 0;
+            if (!generated) {
+                for (int n : {160, 158}) {
+                    if (!policy.fits(cap, used, n)) break;
+                    used += n;
+                    ++count;
+                }
+            }
+            const bool grouped = policy.use_batch(count);
+            if (grouped) {
+                ++batches;
+                generated = 1;
+                stop.slot_writes();
+            }
+            const bool yielded = grouped && policy.should_yield(yielded_rounds, generated > 0, true);
+            yielded_rounds = yielded ? yielded_rounds + 1 : 0;
+            const bool fresh = generated > 0 && generated < 4;
+            if (!yielded && !policy.defer_long(stop, fresh, 0, 1) && stop.allows(8192, 318)) {
+                EXPECT_TRUE(stop.long_first());
+                EXPECT_EQ(count, 0);
+                EXPECT_TRUE(!stop.allows(160, 318));
+                EXPECT_TRUE(stop.allows(8192, 318));
+                stop.read(2048, true);
+                ++long_reads;
+            }
+            waits = stop.waits_after_round(waits, true);
+            if (generated) {
+                generated += policy.decode_steps(yielded, 1);
+                EXPECT_EQ(generated, grouped ? 2 : 6);
+                if (generated == 6) generated = 0;
+            }
+        }
+        EXPECT_EQ(batches, 2);
+        EXPECT_EQ(long_reads, 1);
+        EXPECT_EQ(waits, 0);
+        EXPECT_TRUE(policy.fits(318, 160, 158));
+        const auto small = ink::ExactPrefillPolicy::parse("256", "1");
+        auto stop = small.begin_round(2048, 0, false);
+        int used = 0, count = 0;
+        for (int n : {160, 158}) {
+            if (!small.fits(small.cap(2048, stop), used, n)) break;
+            used += n;
+            ++count;
+        }
+        EXPECT_EQ(count, 1);
+        EXPECT_TRUE(!small.use_batch(count));
+        EXPECT_TRUE(stop.allows(160, 318));
+        EXPECT_EQ(stop.chunk(2048), 2048);
+    });
+    run_test("muse_glimmer_batch_prefill_server_compat", []() {
+        struct NoBatchModel {};
+        NoBatchModel nb;
+        EXPECT_TRUE(!ink::batch_prefill_enabled_compat(nb));
+        EXPECT_EQ(ink::batch_prefill_max_seqs_compat(nb), 0);
+
+        struct MockBatchPrefillModel {
+            bool enabled = true;
+            int max_seqs = 8;
+            int greedy_calls = 0;
+            int logits_calls = 0;
+            int last_K = 0;
+            int last_T = 0;
+            bool batch_prefill_enabled() const { return enabled; }
+            int batch_prefill_max_seqs() const { return max_seqs; }
+            void forward_batch_prefill_greedy(
+                const int32_t* toks, const int* offs, const int* lens,
+                const int* slots, const int* starts, int K, int T_total, int32_t* out_toks) {
+                ++greedy_calls;
+                last_K = K;
+                last_T = T_total;
+                for (int i = 0; i < K; ++i) {
+                    out_toks[i] = toks[offs[i] + lens[i] - 1] + slots[i] * 10 + starts[i];
+                }
+            }
+            void forward_batch_prefill_logits(
+                const int32_t* toks, const int* offs, const int* lens,
+                const int* slots, const int* starts, int K, int T_total, std::vector<float>& logits_flat) {
+                ++logits_calls;
+                last_K = K;
+                last_T = T_total;
+                constexpr int V = 8;
+                logits_flat.assign((size_t)K * V, 0.0f);
+                for (int i = 0; i < K; ++i) {
+                    const int win = (toks[offs[i] + lens[i] - 1] + slots[i] + starts[i]) % V;
+                    logits_flat[(size_t)i * V + (size_t)win] = 5.0f;
+                }
+            }
+        };
+
+        MockBatchPrefillModel m;
+        EXPECT_TRUE(ink::batch_prefill_enabled_compat(m));
+        EXPECT_EQ(ink::batch_prefill_max_seqs_compat(m), 8);
+
+        const int32_t toks[5] = {10, 11, 20, 21, 22};
+        const int offs[2] = {0, 2};
+        const int lens[2] = {2, 3};
+        const int slots[2] = {1, 3};
+        const int starts[2] = {0, 4};
+        int32_t out_toks[2] = {0, 0};
+        ink::forward_batch_prefill_greedy_compat(m, toks, offs, lens, slots, starts, 2, 5, out_toks);
+        EXPECT_EQ(m.greedy_calls, 1);
+        EXPECT_EQ(m.last_K, 2);
+        EXPECT_EQ(m.last_T, 5);
+        EXPECT_EQ(out_toks[0], 11 + 10 + 0);
+        EXPECT_EQ(out_toks[1], 22 + 30 + 4);
+
+        std::vector<float> logits_flat;
+        ink::forward_batch_prefill_logits_compat(m, toks, offs, lens, slots, starts, 2, 5, logits_flat);
+        EXPECT_EQ(m.logits_calls, 1);
+        EXPECT_EQ(logits_flat.size(), 16u);
+        EXPECT_EQ(ink::argmax_token(logits_flat.data(), 8), (11 + 1 + 0) % 8);
+        EXPECT_EQ(ink::argmax_token(logits_flat.data() + 8, 8), (22 + 3 + 4) % 8);
+
+        m.enabled = false;
+        EXPECT_TRUE(!ink::batch_prefill_enabled_compat(m));
+    });
     run_test("muse_glimmer_vision_config_parse", []() {
         const auto root = json::parse(R"({
             "model_type": "muse_glimmer",
@@ -48436,6 +48762,1740 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 1, 1024, 0), 0);
         toks[2][100] = -1;
         EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 4, 1024, 0), 0);
+    });
+    run_test("muse_glimmer_c1_unified_stack_defaults_and_parsers", []() {
+        // Every opt-in env parser MUST default to OFF (0 / false) on null, empty, 0, negative, or invalid text.
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag(nullptr, false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("", false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("   ", false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("0", false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("-1", false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("abc", false));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_env_flag("1x", false));
+        EXPECT_TRUE(ink::muse_glimmer_parse_env_flag("1", false));
+        EXPECT_TRUE(ink::muse_glimmer_parse_env_flag(" 2 ", false));
+
+        // 1. COAL256_PIPE ({0,1}) + Wave 3 opt-in flags + DECODE_LT_LM_HEAD_MIN_B + strict opt_int_str
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("   "), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("2x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode(" 2 "), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_coal256_pipe_mode("3"), 1);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_pipe(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_pipe("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_pipe("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_pipe("2"));
+
+        // Wave 3 default-OFF parsers & eligibility guards
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v2("bad"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v2("1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_coal256_v3("bad"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v3("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_coal256_v3(" 1 "));
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_o_proj_max_splitk(false), 4);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_o_proj_max_splitk(true), 2);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_down_proj_max_splitk(false), 4);
+        EXPECT_EQ(ink::muse_glimmer_c1_verify_down_proj_max_splitk(true), 3);
+        {
+            const auto d0 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!d0.coal256_v3);
+            const auto d1 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(d1.coal256_v3);
+            const auto d2 = ink::muse_glimmer_df2_opts_from_strings(
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(!d2.coal256_v3);
+        }
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));
+
+        // C8/C16 Batched Decode Fast Path V1 opt-in default-OFF parsers & GQA Split-K sizing
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("-1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("1x"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_decode_fast("true"));
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast("3"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_decode_fast("5"), 3);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(0), 4);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(1), 4);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(2), 2);
+        EXPECT_EQ(ink::muse_glimmer_o_proj_max_splitk(3), 2);
+        EXPECT_EQ(ink::muse_glimmer_down_proj_max_splitk(0), 4);
+        EXPECT_EQ(ink::muse_glimmer_down_proj_max_splitk(1), 4);
+        EXPECT_EQ(ink::muse_glimmer_down_proj_max_splitk(2), 4);
+        EXPECT_EQ(ink::muse_glimmer_down_proj_max_splitk(3), 3);
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(0, false));
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(0, true));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(1, false));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(1, true));
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(2, false));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(2, true));
+        EXPECT_TRUE(!ink::muse_glimmer_batch_decode_use_gate_up_sk2(3, false));
+        EXPECT_TRUE(ink::muse_glimmer_batch_decode_use_gate_up_sk2(3, true));
+        // Unified V3 opt-in default-OFF parsers: RADIX_SPLITV, PREFILL_RAGGED, PREFILL_COALESCE_US, NVFP4 min_t
+        EXPECT_TRUE(!ink::muse_glimmer_parse_radix_splitv(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_radix_splitv(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_radix_splitv("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_radix_splitv("-1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_radix_splitv("1x"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_radix_splitv("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_radix_splitv(" 1 "));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_ragged(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_ragged(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_ragged("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_ragged("true"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_prefill_ragged("1"));
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us("-50"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us("1500us"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us(" 1500 "), 1500);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_coalesce_us("9999999"), 500000);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us(nullptr), 0);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us("0"), 0);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us("-1"), 0);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us("2000ms"), 0);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us(" 1500 "), 1500);
+        EXPECT_EQ(ink::parse_prefill_coalesce_us("9999999"), 500000);
+        EXPECT_EQ(ink::mg_prefill_mlp_nvfp4_min_t(ink::MgBatchPrefillMode::Off), 256);
+        EXPECT_EQ(ink::mg_prefill_mlp_nvfp4_min_t(ink::MgBatchPrefillMode::Exact), 256);
+        EXPECT_EQ(ink::mg_prefill_mlp_nvfp4_min_t(ink::MgBatchPrefillMode::PackedNvfp4), 128);
+        EXPECT_EQ(ink::mg_prefill_mlp_nvfp4_min_t(ink::MgBatchPrefillMode::Nvfp4Ffn), 128);
+        EXPECT_EQ(ink::mg_prefill_attn_nvfp4_min_t(ink::MgBatchPrefillMode::Off), 256);
+        EXPECT_EQ(ink::mg_prefill_attn_nvfp4_min_t(ink::MgBatchPrefillMode::Exact), 256);
+        EXPECT_EQ(ink::mg_prefill_attn_nvfp4_min_t(ink::MgBatchPrefillMode::Nvfp4Ffn), 256);
+        EXPECT_EQ(ink::mg_prefill_attn_nvfp4_min_t(ink::MgBatchPrefillMode::PackedNvfp4), 128);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("-1"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("1x"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_batch_attn_fast("yes"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast(" 1 "));
+        EXPECT_TRUE(ink::muse_glimmer_parse_batch_attn_fast("2"));
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("   "), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("2x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("yes"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_batch_attn_fast_mode("5"), 2);
+        EXPECT_TRUE(ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 128, 2048));
+        EXPECT_TRUE(ink::muse_glimmer_gqa16_splitk_tc_eligible(16, 1, 128, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 4, 128, 2048)); // GQA-8 != 16
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 64, 2048));  // HD != 128
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 2, 128, 0));    // kv_cap <= 0
+        EXPECT_TRUE(!ink::muse_glimmer_gqa16_splitk_tc_eligible(32, 0, 128, 2048)); // Hkv <= 0
+        // Default-OFF unchanged
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 2048, true, true, 32, false, 188), 2);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(16, 2, 0, 2048, true, true, 32, false, 188), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(16, 2, 0, 0, true, true, 32, false, 188), 8);
+        // batch_attn_fast=true targets 1.02 waves (~192 CTAs) on 188 SMs for B=8/16/27, leaves B=1 untouched
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 2, 0, 2048, true, true, 32, true, 188), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 2048, true, true, 32, true, 188), 12);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 0, true, true, 32, true, 188), 12);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(16, 2, 0, 2048, true, true, 32, true, 188), 6);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(16, 2, 0, 0, true, true, 32, true, 188), 6);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(27, 2, 0, 2048, true, true, 32, true, 188), 4);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(27, 2, 0, 0, true, true, 32, true, 188), 4);
+        // Capped at min(max_splits, 16)
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(2, 2, 0, 2048, true, true, 32, true, 188), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 2048, true, true, 8, true, 188), 8);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_fast_epilogue("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_verify_fast_epilogue("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_verify_fast_epilogue("2"));
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("   "), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("-2"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("abc"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("2x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_fast_epilogue_mode("5"), 2);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2("0"));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gate_up_sk2("1x"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_gate_up_sk2("1"));
+        EXPECT_TRUE(ink::muse_glimmer_gate_up_sk2_eligible(true, true, 16, 19968, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_gate_up_sk2_eligible(true, true, 2, 19968, 512));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(false, true, 16, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, false, 16, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 1, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 17, 19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_gate_up_sk2_eligible(true, true, 16, 19968, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_vcap_dense_prior("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_vcap_dense_prior("1"));
+
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, false), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, false, true), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(8, true, true), 8);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(0, true, true), 0);
+        // W4A decoupled exact mode=2 keeps SWA splits=32 (layer_aware = (mode == 1) -> false)
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, (2 == 1)), 32);
+        EXPECT_EQ(ink::muse_glimmer_verify_splitk_tc_layer_splits(32, true, (1 == 1)), 16);
+
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 16, 6656, 19968));
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 2, 6656, 9984));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(false, true, 16, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, false, 16, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 1, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 17, 6656, 19968));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(true, true, 16, 6656, 19904)); // not 128-aligned
+
+        EXPECT_TRUE(ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(false, 0, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 4, 16, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 1, 202048, 6656, 0.25f, 0.196f));
+        EXPECT_TRUE(!ink::muse_glimmer_fused_lm_head_argmax_eligible(true, 0, 16, 202048, 6656, -0.25f, 0.196f));
+
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b(nullptr, 4), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("", 4), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("   ", 4), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("abc", 4), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("0x", 4), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("0", 4), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b("-3", 4), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_decode_lt_lm_head_min_b(" 8 ", 4), 8);
+
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str(nullptr), -1);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str(""), -1);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str("   \t"), -1);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str("abc"), -1);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str("1x"), -1);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str("-2"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_opt_int_str(" 2 "), 2);
+
+        // 2. VERIFY_SPLITK_TC + DF2_TC_ATTN
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("-4"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("bad"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("1"), 32);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("4"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("6"), 8);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("16"), 16);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("32"), 32);
+        EXPECT_EQ(ink::muse_glimmer_parse_verify_splitk_tc_splits("64"), 32);
+
+        EXPECT_TRUE(ink::muse_glimmer_verify_splitk_tc_eligible(4, 16, 32, 2, 128, 16, 32, 32));
+        EXPECT_TRUE(ink::muse_glimmer_verify_splitk_tc_eligible(32, 2, 32, 2, 128, 16, 32, 32));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_splitk_tc_eligible(0, 16, 32, 2, 128, 16, 32, 32));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_splitk_tc_eligible(4, 1, 32, 2, 128, 16, 32, 32));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_splitk_tc_eligible(4, 17, 32, 2, 128, 32, 32, 32));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_splitk_tc_eligible(32, 16, 32, 2, 128, 16, 32, 16));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_splitk_tc_eligible(4, 16, 32, 8, 128, 16, 32, 32)); // GQA-4 != mult of 8
+
+        EXPECT_TRUE(!ink::muse_glimmer_parse_df2_tc_attn(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_df2_tc_attn("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_df2_tc_attn("1"));
+        EXPECT_TRUE(ink::muse_glimmer_df2_tc_attn_eligible(16, 16, 32, 8, 128));
+        EXPECT_TRUE(ink::muse_glimmer_df2_tc_attn_eligible(2, 16, 32, 8, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_tc_attn_eligible(1, 16, 32, 8, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_tc_attn_eligible(17, 16, 32, 8, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_tc_attn_eligible(16, 16, 32, 2, 128)); // GQA-16 != 4
+
+        // 3. DF2 opts (FULL_VOCAB, SPLITV_TOPK16, SELECT_PAR, TC_ATTN, COAL256_PIPE, FIX_SWA, FAST_COMMIT)
+        const auto df2_off = ink::muse_glimmer_df2_opts_from_strings(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(!df2_off.full_vocab);
+        EXPECT_TRUE(!df2_off.splitv_topk16);
+        EXPECT_TRUE(!df2_off.select_par);
+        EXPECT_TRUE(!df2_off.tc_attn);
+        EXPECT_EQ(df2_off.coal256_pipe_mode, 0);
+        EXPECT_TRUE(!df2_off.coal256_pipe);
+        EXPECT_TRUE(!df2_off.fix_swa);
+        EXPECT_TRUE(!df2_off.fast_commit);
+
+        const auto df2_on = ink::muse_glimmer_df2_opts_from_strings("1", "1", "1", "1", "1", "1", "1", "1", "2", "1");
+        EXPECT_TRUE(df2_on.full_vocab);
+        EXPECT_TRUE(df2_on.splitv_topk16);
+        EXPECT_TRUE(df2_on.select_par);
+        EXPECT_TRUE(df2_on.tc_attn);
+        EXPECT_EQ(df2_on.coal256_pipe_mode, 1);
+        EXPECT_TRUE(df2_on.coal256_pipe);
+        EXPECT_TRUE(df2_on.coal256_v2);
+        EXPECT_TRUE(df2_on.gate_up_sk2);
+        EXPECT_EQ(df2_on.verify_fast_epilogue_mode, 2);
+        EXPECT_TRUE(df2_on.verify_fast_epilogue);
+        EXPECT_TRUE(df2_on.fix_swa);
+        EXPECT_TRUE(df2_on.fast_commit);
+
+        // DF2 SWA window fix helpers (default-OFF identical, opt-in respects engine.swa_window)
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_override_kv_cap(false, 2048, 0), 2048 + 8192);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_override_kv_cap(false, 2048, 2048), 2048 + 8192);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_override_kv_cap(true, 2048, 0), 0);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_override_kv_cap(true, 2048, 2048), 2048 + 8192);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_window_size(false, 2048, 0), 2048);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_window_size(true, 2048, 0), 0);
+        EXPECT_EQ(ink::muse_glimmer_df2_resolve_window_size(true, 2048, 2048), 2048);
+
+        EXPECT_TRUE(ink::muse_glimmer_df2_use_full_vocab(true, 202048, true, true));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_use_full_vocab(false, 202048, true, true));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_use_full_vocab(true, 202048, false, true));
+        EXPECT_TRUE(ink::muse_glimmer_df2_needs_splitv_scratch(true, 16));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_needs_splitv_scratch(false, 16));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_needs_splitv_scratch(true, 8));
+        EXPECT_TRUE(ink::muse_glimmer_df2_use_splitv_topk16(true, 16, 15, 16, 202048, true));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_use_splitv_topk16(true, 16, 15, 16, 2048, true));
+        EXPECT_TRUE(!ink::muse_glimmer_df2_use_splitv_topk16(true, 16, 15, 16, 202048, false));
+
+        // 4. T1_EXACT + VERIFY_ARGMAX_PAR
+        const auto t1_off = ink::muse_glimmer_t1_exact_resolve(0, -1, -1, -1);
+        EXPECT_TRUE(!t1_off.any_enabled());
+        const auto t1_master = ink::muse_glimmer_t1_exact_resolve(1, -1, -1, -1);
+        EXPECT_EQ(t1_master.attn_fast, 1);
+        EXPECT_EQ(t1_master.gemv_fast, 1);
+        EXPECT_TRUE(t1_master.argmax_par);
+        const auto t1_override = ink::muse_glimmer_t1_exact_resolve(1, 2, 0, -1);
+        EXPECT_EQ(t1_override.attn_fast, 2);
+        EXPECT_EQ(t1_override.gemv_fast, 0);
+        EXPECT_TRUE(t1_override.argmax_par);
+        const auto t1_w4d = ink::muse_glimmer_t1_exact_resolve(0, 3, -1, -1);
+        EXPECT_EQ(t1_w4d.attn_fast, 3);
+        EXPECT_EQ(t1_w4d.gemv_fast, 0);
+        EXPECT_TRUE(!t1_w4d.argmax_par);
+        const auto t1_tc = ink::muse_glimmer_t1_exact_resolve(0, 4, -1, -1);
+        EXPECT_EQ(t1_tc.attn_fast, 4);
+        EXPECT_EQ(t1_tc.gemv_fast, 0);
+        EXPECT_TRUE(!t1_tc.argmax_par);
+        const auto t1_q16_exact = ink::muse_glimmer_t1_exact_resolve(0, 5, -1, -1);
+        EXPECT_EQ(t1_q16_exact.attn_fast, 5);
+        EXPECT_EQ(t1_q16_exact.gemv_fast, 0);
+        EXPECT_TRUE(!t1_q16_exact.argmax_par);
+        const auto t1_q16_s48 = ink::muse_glimmer_t1_exact_resolve(0, 6, -1, -1);
+        EXPECT_EQ(t1_q16_s48.attn_fast, 6);
+        EXPECT_EQ(t1_q16_s48.gemv_fast, 0);
+        EXPECT_TRUE(!t1_q16_s48.argmax_par);
+        EXPECT_EQ(ink::muse_glimmer_t1_exact_resolve(0, 99, -1, -1).attn_fast, 6);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(0), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(1), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(2), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(3), 48);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(4), 48);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(5), 32);
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(6), 48);
+
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 1));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 3));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(1, 32, 2, 128, 6));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q2(2, 32, 2, 128, 1));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 3));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 6));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 2048, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(2, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 4, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_tc(1, 32, 2, 128, 0, 4));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 6));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 0));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(2, 32, 2, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 4, 128, 2048, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 0, 5));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 64, 2048, 6));
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 2), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 1), 8);
+        // W4D T1_ATTN_FAST=3 & TC T1_ATTN_FAST=4: S=48 for both SWA and Full layers
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 4), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 4), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 255, 2048, false, true, 48, 4), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, false, true, 48, 3), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 1023, 2048, false, true, 48, 3), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 511, 2048, false, true, 48, 3), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 255, 2048, false, true, 48, 3), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 3), 32); // caps to max_splits
+        const auto p_lin = ink::muse_glimmer_t1_gemv_plan(ink::MuseGlimmerT1GemvOp::Linear, 6656, 19968, 188);
+        EXPECT_EQ(p_lin.rows_per_warp, 2);
+        EXPECT_TRUE(p_lin.warps_per_block >= 4 && p_lin.warps_per_block <= 18);
+        EXPECT_TRUE(ink::muse_glimmer_t1_argmax_par_eligible(true, 202048));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_argmax_par_eligible(false, 202048));
+        EXPECT_TRUE(!ink::muse_glimmer_t1_argmax_par_eligible(true, 1024));
+
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_argmax_par(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_verify_argmax_par("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_verify_argmax_par("1"));
+        EXPECT_TRUE(ink::muse_glimmer_verify_argmax_par_eligible(true, 16, 16, 202048));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_argmax_par_eligible(true, 1, 16, 202048));
+        EXPECT_TRUE(!ink::muse_glimmer_verify_argmax_par_eligible(false, 16, 16, 202048));
+    });
+    run_test("dflash2_muse_glimmer_c1_opts_defaults_and_full_vocab", []() {
+        const auto o = ink::muse_glimmer_df2_opts_from_strings(nullptr, nullptr, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(!o.full_vocab && !o.splitv_topk16 && !o.select_par && !o.tc_attn &&
+                    !o.coal256_pipe && o.coal256_pipe_mode == 0 && !o.coal256_v2 && !o.gate_up_sk2 &&
+                    !o.verify_fast_epilogue && o.verify_fast_epilogue_mode == 0 && !o.fix_swa && !o.fast_commit);
+        EXPECT_TRUE(ink::muse_glimmer_df2_use_full_vocab(true, 202048, true, true));
+        EXPECT_TRUE(ink::muse_glimmer_df2_tc_attn_eligible(16, 16, 32, 8, 128));
+    });
+    run_test("muse_glimmer_vcap_dense_prior_w3d", []() {
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag(nullptr));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag(""));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("0"));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("-1"));
+        EXPECT_TRUE(!ink::vcap_parse_dense_prior_flag("1x"));
+        EXPECT_TRUE(ink::vcap_parse_dense_prior_flag("1"));
+        EXPECT_TRUE(ink::vcap_parse_dense_prior_flag(" 1 "));
+
+        // Dense prior: T1 = 10.5, L=2..16 = 13.0 + 0.15*L, draft = 2.6 (no L=9 cliff!)
+        EXPECT_TRUE(std::fabs(ink::vcap_verify_cost_ms(1, 1, 1, true) - 10.5) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::vcap_draft_cost_ms(1, true) - 2.6) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::vcap_prior_round_cost_ms(1, 1, 0, 1, true) - 10.5) < 1e-9);
+        for (int L = 2; L <= 16; ++L) {
+            EXPECT_TRUE(std::fabs(ink::vcap_verify_cost_ms(1, L, 1, true) - (13.0 + 0.15 * L)) < 1e-9);
+            EXPECT_TRUE(std::fabs(ink::vcap_prior_round_cost_ms(1, L, 0, 1, true) - (13.0 + 0.15 * L + 2.6)) < 1e-9);
+        }
+        // Verify no bogus L=9 cliff in dense prior vs MoE prior
+        const double dense_step_8_9 = ink::vcap_verify_cost_ms(1, 9, 1, true) - ink::vcap_verify_cost_ms(1, 8, 1, true);
+        const double moe_step_8_9 = ink::vcap_verify_cost_ms(1, 9, 1, false) - ink::vcap_verify_cost_ms(1, 8, 1, false);
+        EXPECT_TRUE(std::fabs(dense_step_8_9 - 0.15) < 1e-9);
+        EXPECT_TRUE(moe_step_8_9 > 10.0);
+
+        // With moderately high draft confidences, dense prior does NOT stall at k=7 (L=8) cliff
+        float confs[15];
+        for (int j = 0; j < 15; ++j) confs[j] = 0.85f;
+        ink::VcapCostTracker moe_tracker;
+        ink::VcapCostTracker dense_tracker;
+        dense_tracker.set_dense_prior(true);
+        EXPECT_TRUE(!moe_tracker.dense_prior());
+        EXPECT_TRUE(dense_tracker.dense_prior());
+        const int k_moe = ink::select_vcap_verify_k(1, 15, 64, 1024, confs, 15, 0, 1, &moe_tracker);
+        const int k_dense = ink::select_vcap_verify_k(1, 15, 64, 1024, confs, 15, 0, 1, &dense_tracker);
+        EXPECT_TRUE(k_dense > k_moe);
+        EXPECT_TRUE(k_dense >= 12);
+    });
+    run_test("muse_glimmer_prefill_cpu_topk64_parity_and_guards", []() {
+        // Flag parser strictness (opt-in OFF by default).
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled(nullptr));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled(""));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("0"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("2"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("11"));
+        EXPECT_TRUE(!ink::mg_cpu_topk64_enabled("true"));
+        EXPECT_TRUE(ink::mg_cpu_topk64_enabled("1"));
+
+        // Model/runtime gate (single-GPU non-PP CUDA Muse only).
+        constexpr int V = 202048;
+        for (int slots : {1, 16, 64}) {
+            EXPECT_TRUE(ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V, false));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 2, false, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, true, V, V, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V - 1, V - 1, true));
+            EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(slots, 1, false, V, V - 1, true));
+        }
+        EXPECT_TRUE(!ink::mg_prefill_cpu_topk64_allowed(0, 1, false, V, V, true));
+
+        // Server compat trait isolates strictly to models providing supports_prefill_cpu_topk64().
+        struct OtherModelStub {};
+        struct MockCudaMuseStub {
+            bool flag = false;
+            bool supports_prefill_cpu_topk64() const { return flag; }
+        };
+        OtherModelStub other_m;
+        MockCudaMuseStub cuda_muse_m;
+        EXPECT_TRUE(!ink::supports_prefill_cpu_topk64_compat(other_m));
+        EXPECT_TRUE(!ink::supports_prefill_cpu_topk64_compat(cuda_muse_m));
+        cuda_muse_m.flag = true;
+        EXPECT_TRUE(ink::supports_prefill_cpu_topk64_compat(cuda_muse_m));
+        auto has_method = []<typename M>() constexpr {
+            return requires(const M& m) {
+                { m.supports_prefill_cpu_topk64() } -> std::convertible_to<bool>;
+            };
+        };
+        static_assert(!has_method.template operator()<OtherModelStub>());
+        static_assert(has_method.template operator()<MockCudaMuseStub>());
+#ifdef WARPGRID_METAL
+        static_assert(!has_method.template operator()<ink::MuseGlimmerModel>());
+#endif
+
+        // Distribution, token ID, and RNG state parity vs generic sample_token.
+        std::vector<float> logits(V);
+        for (int i = 0; i < V; ++i) logits[i] = -float(i) / 256.f;
+        std::mt19937 shuf(29);
+        for (float temp : {0.1f, 0.7f, 1.0f, 2.0f}) {
+            std::shuffle(logits.begin(), logits.end(), shuf);
+            for (float top_p : {0.01f, 0.5f, 0.95f, 1.0f}) {
+                const auto ref_dist = ink::build_filtered_distribution(
+                    logits.data(), V, temp, top_p, 0.0f, -1, 0.0f, 64, 0.0f, nullptr);
+                const auto fast_dist = ink::mg_try_topk64(
+                    logits.data(), V, temp, top_p, 64, 0.0f, 0.0f, nullptr);
+                EXPECT_TRUE(fast_dist == ref_dist);
+                std::mt19937 rng_fast(2026), rng_ref(2026);
+                for (int draw = 0; draw < 16; ++draw) {
+                    int32_t tok_fast = -1;
+                    const bool ok = ink::mg_try_sample_prefill_topk64(
+                        logits.data(), V, temp, top_p, 0.0f, 64, 0.0f,
+                        false, false, false, false, true, rng_fast, tok_fast);
+                    EXPECT_TRUE(ok);
+                    const int32_t tok_ref = ink::sample_token(
+                        logits, temp, top_p, rng_ref, 0.0f, -1, 0.0f, 64, 0.0f);
+                    EXPECT_EQ(tok_fast, tok_ref);
+                    EXPECT_TRUE(rng_fast == rng_ref);
+                }
+            }
+        }
+
+        // Negative / fallback cases: must return false, leave out_tok and rng untouched.
+        auto expect_fallback = [&](const float* ptr, int vocab, float temp, float top_p,
+                                   float eff_softcap, int top_k, float min_p,
+                                   bool gram_con, bool gram_act, bool pen_act,
+                                   bool ret_lp, bool allowed) {
+            std::mt19937 rng_fast(909), rng_before(909), rng_ref(909);
+            int32_t tok = -777;
+            const bool ok = ink::mg_try_sample_prefill_topk64(
+                ptr, vocab, temp, top_p, eff_softcap, top_k, min_p,
+                gram_con, gram_act, pen_act, ret_lp, allowed, rng_fast, tok);
+            EXPECT_TRUE(!ok);
+            EXPECT_EQ(tok, -777);
+            EXPECT_TRUE(rng_fast == rng_before);
+            if (ptr && vocab > 0 && std::isfinite(eff_softcap)) {
+                const int32_t fb = ink::sample_token(
+                    ptr, vocab, temp, top_p, rng_fast, eff_softcap, -1, 0.0f, top_k, min_p);
+                const int32_t rf = ink::sample_token(
+                    ptr, vocab, temp, top_p, rng_ref, eff_softcap, -1, 0.0f, top_k, min_p);
+                EXPECT_EQ(fb, rf);
+                EXPECT_TRUE(rng_fast == rng_ref);
+            }
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, false);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 20.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, -1.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, qnan, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, true, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, true, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, true, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, true, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 0, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 63, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 65, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 0.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(logits.data(), V, 1.f, 0.95f, 0.f, 64, 0.05f, false, false, false, false, true);
+        expect_fallback(logits.data(), V - 1, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+        expect_fallback(nullptr, V, 1.f, 0.95f, 0.f, 64, 0.f, false, false, false, false, true);
+
+        std::sort(logits.begin(), logits.end(), std::greater<float>());
+        for (int idx : {1, 64}) {
+            const float old = logits[idx];
+            logits[idx] = logits[idx - 1];
+            expect_fallback(logits.data(), V, 1.f, 1.f, 0.f, 64, 0.f, false, false, false, false, true);
+            logits[idx] = old;
+        }
+        const float saved = logits.back();
+        logits.back() = qnan;
+        expect_fallback(logits.data(), V, 1.f, 1.f, 0.f, 64, 0.f, false, false, false, false, true);
+        logits.back() = saved;
+    });
+    run_test("muse_glimmer_prefill_fast_and_adaptive_coalesce_helpers", []() {
+        // Default OFF & strict integer parsing for WARPGRID_MG_PREFILL_FAST
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("3"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("4"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("5"), 5);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 5);
+
+        // Adaptive prefill coalesce parser & probe calculation
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_prefill_coalesce_adaptive("1"));
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(0, false), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(0, true), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(8000, false), 8000);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(8000, true), 150);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(100, true), 100);
+
+        // Effective attention NVFP4 min_t threshold
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 0), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 1), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 2), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 3), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(128, 2), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(32, 2), 32);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 0), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 2), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 3), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(128, 3), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(32, 3), 32);
+
+        // Phase 2: inline norm->nvfp4_swiz eligibility & bucketed short-prefill CUDA graph helpers
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(0, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(2, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 6640)); // not 64-aligned
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 8256)); // D>>3 > 1024
+
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(16, 1024), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(17, 1024), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(64, 1024), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(65, 1024), 128);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(128, 1024), 128);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(129, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(186, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(256, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(257, 1024), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(186, 128), 0);
+
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(64), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(128), 1);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(256), 2);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(0), -1);
+
+        auto base_ok = [&]() {
+            return ink::muse_glimmer_prefill_graph_eligible(
+                3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128);
+        };
+        EXPECT_TRUE(base_ok());
+        // Prefix-cache continuation (start_pos > 0) is supported via d_pos
+        EXPECT_TRUE(ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 64, 128, 0, 4, 1024, 1, false, false, false, false, true, true, false, 128));
+        // Negative guards
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            2, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, false, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, true, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 2, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, true, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, true, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, true, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, true, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, true, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 64));
+    });
+    run_test("muse_glimmer_long_prefill_l1235_helpers", []() {
+        // 1. Default-OFF and PF=4 unified + individual override parsing
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(0, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!off0.swiz_fast);
+            EXPECT_EQ(off0.mlp_slice, 0);
+            EXPECT_TRUE(!off0.fused_qkvg);
+            EXPECT_TRUE(!off0.last_layer_m1);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            const auto off3 = ink::muse_glimmer_long_prefill_opts_from_strings(3, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!off3.any_enabled());
+
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(4, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(pf4.swiz_fast);
+            EXPECT_EQ(pf4.mlp_slice, 1);
+            EXPECT_TRUE(pf4.fused_qkvg);
+            EXPECT_TRUE(pf4.last_layer_m1);
+            EXPECT_TRUE(pf4.any_enabled());
+
+            // Explicit =0 overrides disable individual levers under PF=4 for clean ablation
+            const auto pf4_no_l1 = ink::muse_glimmer_long_prefill_opts_from_strings(4, "0", nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!pf4_no_l1.swiz_fast && pf4_no_l1.mlp_slice == 1 && pf4_no_l1.fused_qkvg && pf4_no_l1.last_layer_m1);
+            const auto pf4_no_l2 = ink::muse_glimmer_long_prefill_opts_from_strings(4, nullptr, "0", nullptr, nullptr);
+            EXPECT_TRUE(pf4_no_l2.swiz_fast && pf4_no_l2.mlp_slice == 0 && pf4_no_l2.fused_qkvg && pf4_no_l2.last_layer_m1);
+            const auto pf4_no_l3 = ink::muse_glimmer_long_prefill_opts_from_strings(4, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(pf4_no_l3.swiz_fast && pf4_no_l3.mlp_slice == 1 && !pf4_no_l3.fused_qkvg && pf4_no_l3.last_layer_m1);
+            const auto pf4_no_l5 = ink::muse_glimmer_long_prefill_opts_from_strings(4, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf4_no_l5.swiz_fast && pf4_no_l5.mlp_slice == 1 && pf4_no_l5.fused_qkvg && !pf4_no_l5.last_layer_m1);
+
+            // Individual opt-in under PF=0 / PF=3 + custom slice count
+            const auto solo_l2 = ink::muse_glimmer_long_prefill_opts_from_strings(0, nullptr, "6", nullptr, nullptr);
+            EXPECT_TRUE(!solo_l2.swiz_fast && solo_l2.mlp_slice == 6 && !solo_l2.fused_qkvg && !solo_l2.last_layer_m1);
+            const auto solo_l3 = ink::muse_glimmer_long_prefill_opts_from_strings(3, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(!solo_l3.swiz_fast && solo_l3.mlp_slice == 0 && solo_l3.fused_qkvg && !solo_l3.last_layer_m1);
+        }
+
+        // 2. L1: kMuseGlimmerE4m3InvLut[256] bit-exact reciprocal parity for all 256 bytes
+        for (int b = 0; b < 256; ++b) {
+            const float lut_v = ink::kMuseGlimmerE4m3InvLut[b];
+            const float e4 = ink::muse_glimmer_e4m3_branchless(static_cast<uint8_t>(b));
+            const int mag = b & 0x7F;
+            if (mag == 0 || mag == 0x7F) {
+                uint32_t lut_bits = 0u;
+                std::memcpy(&lut_bits, &lut_v, sizeof(uint32_t));
+                EXPECT_EQ(lut_bits, 0u);
+            } else {
+                const float ref_inv = 1.0f / e4;
+                uint32_t lut_bits = 0u, ref_bits = 0u;
+                std::memcpy(&lut_bits, &lut_v, sizeof(uint32_t));
+                std::memcpy(&ref_bits, &ref_inv, sizeof(uint32_t));
+                EXPECT_EQ(lut_bits, ref_bits);
+            }
+        }
+
+        // 3. L1: CTA bdim=416 (13 warps, 3 CTAs/SM) for H=6656 and clean fallback
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(false, 6656), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(true, 6656), 416);
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(true, 4096), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(true, 6640), 0);   // not 64-aligned
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(true, 16448), 0);  // n_blk > 1024
+
+        // 4. L2: N-slice schedule, pointer/swizzle identity, coalesced tile writer math, and d_mlp_act aliasing
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(0, 4096, 19968), 1);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 512, 19968), 1);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 1024, 19968), 3);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 2048, 19968), 3);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 3072, 19968), 6);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 4096, 19968), 6);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 6144, 19968), 12);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(6, 2048, 19968), 6);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(5, 2048, 19968), 4); // falls back to valid divisor 4? Wait: 19968/4=4992 (39*128)!
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 4096, 9984), 6);  // TP=2: 9984/6=1664 (13*128)
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_num_slices(1, 4096, 19904), 1); // not 128-aligned
+
+        // Verify exact weight swizzle slice identity for I=19968, D=6656 across all 6 slices
+        {
+            const int I = 19968, D = 6656, K_s = D >> 4, S = 6, I_slice = I / S;
+            for (int s = 0; s < S; ++s) {
+                const int row_start = s * I_slice;
+                size_t fp4_off = 0u, sc_off = 0u;
+                EXPECT_TRUE(ink::muse_glimmer_prefill_mlp_slice_offsets(row_start, I_slice, I, D, fp4_off, sc_off));
+                EXPECT_EQ(fp4_off, static_cast<size_t>(row_start) * static_cast<size_t>(D >> 1));
+                EXPECT_EQ(sc_off, static_cast<size_t>(row_start) * static_cast<size_t>(K_s));
+                for (int r_loc : {0, 1, 31, 32, 63, 64, 95, 96, 127, 128, I_slice - 1}) {
+                    for (int col : {0, 1, 2, 3, 4, 207, K_s - 1}) {
+                        const size_t sliced_idx = sc_off + ink::muse_glimmer_nvfp4_swizzle_idx_host(r_loc, col, K_s);
+                        const size_t full_idx = ink::muse_glimmer_nvfp4_swizzle_idx_host(row_start + r_loc, col, K_s);
+                        EXPECT_EQ(sliced_idx, full_idx);
+                    }
+                }
+            }
+            // Verify coalesced 128x4 output tile writer index matches mg_nvfp4_swizzle_idx for all slices
+            const int K_s_total = I >> 4;
+            for (int s = 0; s < S; ++s) {
+                const int col_offset = s * I_slice;
+                const int num_tk_local = I_slice >> 6;
+                for (int tm = 0; tm < 2; ++tm) {
+                    for (int tk_local : {0, 1, num_tk_local - 1}) {
+                        const int tk_global = (col_offset >> 6) + tk_local;
+                        const size_t tile_base =
+                            (static_cast<size_t>(tm) * static_cast<size_t>(K_s_total >> 2) + static_cast<size_t>(tk_global)) * 512u;
+                        for (int grp = 0; grp < 4; ++grp) {
+                            for (int r32 : {0, 7, 15, 31}) {
+                                for (int k_in = 0; k_in < 4; ++k_in) {
+                                    const int row = (tm << 7) + (grp << 5) + r32;
+                                    const int col_global = (col_offset >> 4) + tk_local * 4 + k_in;
+                                    const size_t coal_idx = tile_base + static_cast<size_t>(r32) * 16u
+                                                          + static_cast<size_t>(grp) * 4u + static_cast<size_t>(k_in);
+                                    EXPECT_EQ(coal_idx, ink::muse_glimmer_nvfp4_swizzle_idx_host(row, col_global, K_s_total));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            size_t sc_off = 0u;
+            EXPECT_TRUE(ink::muse_glimmer_prefill_down_in_fits_mlp_act(2048, 2048, 2048, I, sc_off));
+            EXPECT_EQ(sc_off & 255u, 0u);
+            EXPECT_TRUE(ink::muse_glimmer_prefill_down_in_fits_mlp_act(4096, 4096, 4096, I, sc_off));
+            EXPECT_EQ(sc_off & 255u, 0u);
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_down_in_fits_mlp_act(4096, 4096, 1024, I, sc_off));
+        }
+
+        // 5. L3: Fused W_qkvg layout, sub-pointer swizzle identity, and BF16-safe alpha scaling
+        {
+            EXPECT_TRUE(ink::muse_glimmer_fused_qkvg_load_eligible(true, true, true, 4096, 256, 6656));
+            EXPECT_TRUE(!ink::muse_glimmer_fused_qkvg_load_eligible(false, true, true, 4096, 256, 6656));
+            EXPECT_TRUE(!ink::muse_glimmer_fused_qkvg_load_eligible(true, true, false, 4096, 256, 6656));
+            EXPECT_TRUE(!ink::muse_glimmer_fused_qkvg_load_eligible(true, true, true, 4096, 192, 6656));
+            const auto lay = ink::muse_glimmer_fused_qkvg_layout(4096, 256, 6656);
+            EXPECT_EQ(lay.N_total, 8704);
+            EXPECT_EQ(lay.q_fp4_off, 0u);
+            EXPECT_EQ(lay.k_fp4_off, 4096u * 3328u);
+            EXPECT_EQ(lay.v_fp4_off, (4096u + 256u) * 3328u);
+            EXPECT_EQ(lay.g_fp4_off, (4096u + 512u) * 3328u);
+            EXPECT_EQ(lay.total_fp4_bytes, 8704u * 3328u);
+            EXPECT_EQ(lay.total_sc_bytes, 8704u * 416u);
+            // Verify swizzle sub-pointer identity for Q, K, V, G and contiguous KV (N=512)
+            const int K_s = 6656 >> 4;
+            const int row_bases[4] = {0, 4096, 4352, 4608};
+            const size_t sc_offs[4] = {lay.q_sc_off, lay.k_sc_off, lay.v_sc_off, lay.g_sc_off};
+            const int dims[4] = {4096, 256, 256, 4096};
+            for (int p = 0; p < 4; ++p) {
+                for (int r : {0, 31, 64, 127, dims[p] - 1}) {
+                    for (int col : {0, 3, 200, K_s - 1}) {
+                        EXPECT_EQ(
+                            sc_offs[p] + ink::muse_glimmer_nvfp4_swizzle_idx_host(r, col, K_s),
+                            ink::muse_glimmer_nvfp4_swizzle_idx_host(row_bases[p] + r, col, K_s));
+                    }
+                }
+            }
+            // Contiguous KV view (N=512 starting at k_sc_off)
+            for (int r : {0, 127, 255, 256, 511}) {
+                EXPECT_EQ(
+                    lay.k_sc_off + ink::muse_glimmer_nvfp4_swizzle_idx_host(r, 7, K_s),
+                    ink::muse_glimmer_nvfp4_swizzle_idx_host(4096 + r, 7, K_s));
+            }
+            // Alpha ref stability
+            EXPECT_EQ(ink::muse_glimmer_fused_qkvg_alpha_ref(1e-4f, 1.2e-4f, 0.8e-4f, 1.1e-4f), 1e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_qkvg_alpha_ref(0.0f, 1.2e-4f, 0.8e-4f, 1.1e-4f), 1.2e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_qkvg_alpha_ref(1e-6f, 1e-3f, 1e-4f, 1e-4f), 1e-3f);
+            EXPECT_EQ(ink::muse_glimmer_fused_qkvg_alpha_ref(0.0f, 0.0f, 0.0f, 0.0f), 1.0f);
+            EXPECT_EQ(ink::muse_glimmer_fused_kv_alpha_ref(1.2e-4f, 0.8e-4f), 1.2e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_kv_alpha_ref(0.0f, 0.8e-4f), 0.8e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_kv_alpha_ref(0.0f, 0.0f), 1.0f);
+        }
+
+        // 6. L5: Layer-51 M=1 eligibility guards (exhaustive positive + negative checks)
+        {
+            auto ok = [&]() {
+                return ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                    true, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 1, false);
+            };
+            EXPECT_TRUE(ok());
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                false, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 50, 51, 52, 2048, true, false, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 50, 52, 2048, true, false, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 1, true, false, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, false, false, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, true, false, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, true, false, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, true, false, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, true, false, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, false, true, false, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, false, false, true, false, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, false, false, false, true, 1, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 2, false));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
+                true, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 1, true));
+        }
+    });
+    run_test("muse_glimmer_long_prefill_l4_helpers", []() {
+        // 1. Default-OFF at PF=0..4, auto-ON at PF=5 unless explicitly overridden to 0, individual opt-in
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!off0.prefill_attn_fused_quant);
+            EXPECT_EQ(off0.prefill_fa2_v2_mode, 0);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            // PF=4 MUST keep L4a and L4b strictly OFF (pure Wave 1)
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(pf4.swiz_fast && pf4.mlp_slice == 1 && pf4.fused_qkvg && pf4.last_layer_m1);
+            EXPECT_TRUE(!pf4.prefill_attn_fused_quant);
+            EXPECT_EQ(pf4.prefill_fa2_v2_mode, 0);
+
+            // PF=5 enables Wave 1 (except mlp_slice=0) + L4a + L4b + L6a/b/c unless overridden to 0
+            const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(pf5.swiz_fast && pf5.mlp_slice == 0 && pf5.fused_qkvg && pf5.last_layer_m1);
+            EXPECT_TRUE(pf5.prefill_attn_fused_quant);
+            EXPECT_EQ(pf5.prefill_fa2_v2_mode, 1);
+            EXPECT_TRUE(pf5.lt_autotune && pf5.qkvg_zero_copy_g && pf5.fused_gate_up);
+            EXPECT_TRUE(pf5.any_enabled());
+
+            const auto pf5_no_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(!pf5_no_l4a.prefill_attn_fused_quant && pf5_no_l4a.prefill_fa2_v2_mode == 1);
+
+            const auto pf5_no_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_l4b.prefill_attn_fused_quant && pf5_no_l4b.prefill_fa2_v2_mode == 0);
+
+            // Individual standalone opt-in at PF=0 and PF=4
+            const auto solo_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(solo_l4a.prefill_attn_fused_quant && solo_l4a.prefill_fa2_v2_mode == 0 && solo_l4a.any_enabled());
+
+            const auto solo_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_l4b.prefill_attn_fused_quant && solo_l4b.prefill_fa2_v2_mode == 1 && solo_l4b.any_enabled());
+
+            const auto pf4_plus_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(pf4_plus_l4a.swiz_fast && pf4_plus_l4a.prefill_attn_fused_quant && pf4_plus_l4a.prefill_fa2_v2_mode == 0);
+
+            const auto pf4_plus_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, "2");
+            EXPECT_TRUE(pf4_plus_l4b.swiz_fast && !pf4_plus_l4b.prefill_attn_fused_quant && pf4_plus_l4b.prefill_fa2_v2_mode == 1);
+        }
+
+        // 2. muse_glimmer_swiz128_col_host: bijection, involution, and 0 bank conflicts across cp.async + ldmatrix
+        {
+            auto bank_group_16b = [](int r, int c) -> int {
+                const int c_phys = ink::muse_glimmer_swiz128_col_host(r, c);
+                // Row stride = 128 BF16 = 256 B (64 banks == 0 mod 32); each 16B chunk = 4 banks.
+                const int byte_off = (r * 128 + c_phys) * 2;
+                const int bank = (byte_off / 4) & 31;
+                if ((bank & 3) != 0) return -1;
+                return bank >> 2; // 0..7
+            };
+
+            // Bijection + involution across all 8 row classes x 16 16B chunks (and all 128 elements)
+            for (int r = 0; r < 64; ++r) {
+                uint32_t seen_chunks = 0u;
+                for (int ch = 0; ch < 16; ++ch) {
+                    const int c = ch * 8;
+                    const int s = ink::muse_glimmer_swiz128_col_host(r, c);
+                    EXPECT_EQ(s & 7, 0);
+                    EXPECT_TRUE(s >= 0 && s < 128);
+                    EXPECT_EQ(ink::muse_glimmer_swiz128_col_host(r, s), c);
+                    seen_chunks |= (1u << (s >> 3));
+                }
+                EXPECT_EQ(seen_chunks, 0xFFFFu);
+                // Element-wise bijection & preservation of intra-16B-chunk order
+                for (int c = 0; c < 128; ++c) {
+                    const int s = ink::muse_glimmer_swiz128_col_host(r, c);
+                    EXPECT_EQ(s & 7, c & 7);
+                    EXPECT_EQ(ink::muse_glimmer_swiz128_col_host(r, s), c);
+                }
+            }
+
+            // 0 bank conflicts on cp.async 8-lane 128B wavefronts (lo 0..56 and hi 64..120)
+            for (int r = 0; r < 64; ++r) {
+                uint32_t m_lo = 0u, m_hi = 0u;
+                for (int i = 0; i < 8; ++i) {
+                    const int bg_lo = bank_group_16b(r, i * 8);
+                    const int bg_hi = bank_group_16b(r, 64 + i * 8);
+                    EXPECT_TRUE(bg_lo >= 0 && bg_lo < 8);
+                    EXPECT_TRUE(bg_hi >= 0 && bg_hi < 8);
+                    m_lo |= (1u << bg_lo);
+                    m_hi |= (1u << bg_hi);
+                }
+                EXPECT_EQ(m_lo, 0xFFu);
+                EXPECT_EQ(m_hi, 0xFFu);
+            }
+
+            // 0 bank conflicts on ldmatrix.x4 (4 8-lane groups) for Q
+            for (int r_base : {0, 16, 32, 48}) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int ld_q_row = r_base + (lane & 15);
+                            const int ld_q_col_off = (lane & 16) ? 8 : 0;
+                            const int bg = bank_group_16b(ld_q_row, d0 + ld_q_col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x2 (2 8-lane groups) for K
+            for (int kn_base = 0; kn_base < 64; kn_base += 8) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 2; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int kr = kn_base + (lane & 7);
+                            const int col_off = (lane & 8) ? 8 : 0;
+                            const int bg = bank_group_16b(kr, d0 + col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x4 (4 8-lane groups) for K (L4b-x4 paired nt=2p, 2p+1)
+            for (int p = 0; p < 4; ++p) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int ld_k_row_off = ((lane & 16) ? 8 : 0) + (lane & 7);
+                            const int ld_k_col_off = (lane & 8) ? 8 : 0;
+                            const int kr = p * 16 + ld_k_row_off;
+                            const int bg = bank_group_16b(kr, d0 + ld_k_col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x2.trans (2 8-lane groups) for V
+            for (int vk_base = 0; vk_base < 64; vk_base += 16) {
+                for (int dt = 0; dt < 16; ++dt) {
+                    for (int g = 0; g < 2; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int vr = vk_base + (lane & 15);
+                            const int bg = bank_group_16b(vr, dt * 8);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x4.trans (4 8-lane groups) for V (L4b-x4 paired dt=2dp, 2dp+1)
+            for (int vk_base = 0; vk_base < 64; vk_base += 16) {
+                for (int dp = 0; dp < 8; ++dp) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int vr = vk_base + (lane & 15);
+                            const int ld_v_col_off = (lane & 16) ? 8 : 0;
+                            const int bg = bank_group_16b(vr, dp * 16 + ld_v_col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+        }
+
+        // 3. muse_glimmer_attn_fused_sc_swiz_offset_host: exhaustive byte-for-byte identity with mg_nvfp4_swizzle_idx
+        {
+            const int Hq = 32;
+            const int K_s = Hq * 8; // HD=128 -> 8 scale blocks per head
+            // BQ=64: even/odd q_tiles across tm=0..2 (q_tile=0..5)
+            for (int q_tile = 0; q_tile < 6; ++q_tile) {
+                const int q_base = q_tile * 64;
+                for (int h = 0; h < Hq; ++h) {
+                    for (int tk_local = 0; tk_local < 2; ++tk_local) {
+                        for (int r_sub = 0; r_sub < 32; ++r_sub) {
+                            const size_t base_off = ink::muse_glimmer_attn_fused_sc_swiz_offset_host(
+                                q_base, h, Hq, tk_local, r_sub, 64);
+                            EXPECT_EQ(base_off & 7u, 0u); // 8-byte aligned uint2 store
+                            for (int k_in = 0; k_in < 4; ++k_in) {
+                                const int col = h * 8 + tk_local * 4 + k_in;
+                                const size_t ref_a = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub, col, K_s);
+                                const size_t ref_b = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub + 32, col, K_s);
+                                EXPECT_EQ(base_off + static_cast<size_t>(k_in), ref_a);
+                                EXPECT_EQ(base_off + 4u + static_cast<size_t>(k_in), ref_b);
+                            }
+                        }
+                    }
+                }
+            }
+            // BQ=32: quads 0..3 across tm=0..2 (q_tile=0..11)
+            for (int q_tile = 0; q_tile < 12; ++q_tile) {
+                const int q_base = q_tile * 32;
+                for (int h = 0; h < Hq; ++h) {
+                    for (int tk_local = 0; tk_local < 2; ++tk_local) {
+                        for (int r_sub = 0; r_sub < 32; ++r_sub) {
+                            const size_t base_off = ink::muse_glimmer_attn_fused_sc_swiz_offset_host(
+                                q_base, h, Hq, tk_local, r_sub, 32);
+                            EXPECT_EQ(base_off & 3u, 0u); // 4-byte aligned uint32_t store
+                            for (int k_in = 0; k_in < 4; ++k_in) {
+                                const int col = h * 8 + tk_local * 4 + k_in;
+                                const size_t ref_a = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub, col, K_s);
+                                EXPECT_EQ(base_off + static_cast<size_t>(k_in), ref_a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. muse_glimmer_fa2_v2_phase_bounds: exhaustive partition & unmasked Phase-2 invariant checks
+        {
+            const int bk = 64;
+            const int bq = 64;
+            for (int T : {32, 64, 186, 512, 2048, 4096}) {
+                for (int W : {0, 32, 2048}) {
+                    for (int sp : {0, 1, 137, 2047, 2048, 2100}) {
+                        const int n_qt = (T + bq - 1) / bq;
+                        for (int qt = 0; qt < n_qt; ++qt) {
+                            const int q_base = qt * bq;
+                            const int q_end = std::min(q_base + bq, T);
+                            const auto b = ink::muse_glimmer_fa2_v2_phase_bounds(q_base, q_end, sp, W, bk);
+                            const int pos_min = sp + q_base;
+                            const int pos_max = sp + q_end - 1;
+                            const int ks_min = (W > 0 && pos_min >= W) ? (pos_min - W + 1) : 0;
+                            const int ks_max = (W > 0 && pos_max >= W) ? (pos_max - W + 1) : 0;
+
+                            EXPECT_EQ(b.k_begin, ks_min);
+                            EXPECT_EQ(b.k_limit, pos_max + 1);
+                            EXPECT_TRUE(b.n_tiles >= 1);
+                            // Exact partition [0, left_end) U [mid_start, mid_end) U [mid_end, n_tiles) == [0, n_tiles)
+                            EXPECT_TRUE(0 <= b.left_end);
+                            EXPECT_EQ(b.left_end, b.mid_start);
+                            EXPECT_TRUE(b.mid_start <= b.mid_end);
+                            EXPECT_TRUE(b.mid_end <= b.n_tiles);
+                            // Total key range covers every valid key for every query in [q_base, q_end)
+                            EXPECT_TRUE(b.k_begin <= ks_min);
+                            EXPECT_TRUE(b.k_begin + b.n_tiles * bk >= b.k_limit);
+                            EXPECT_TRUE(b.k_begin + (b.n_tiles - 1) * bk < b.k_limit);
+                            // Every Phase-2 tile is 100% unmasked & full-length for ALL queries in [q_base, q_end)
+                            for (int t = b.mid_start; t < b.mid_end; ++t) {
+                                const int kv_start = b.k_begin + t * bk;
+                                const int kv_end = kv_start + bk - 1;
+                                EXPECT_TRUE(kv_start >= ks_max);
+                                EXPECT_TRUE(kv_end <= pos_min);
+                                EXPECT_TRUE(kv_start + bk <= b.k_limit);
+                            }
+                            // Phase-1 tiles (if any) must actually touch SWA left boundary (kb < ks_max)
+                            for (int t = 0; t < b.left_end; ++t) {
+                                const int kv_start = b.k_begin + t * bk;
+                                EXPECT_TRUE(kv_start < ks_max);
+                            }
+                            // Phase-3 tiles (if any) must either cross causal diagonal (kv_end > pos_min) or overlap Phase 1
+                            if (b.mid_end > b.mid_start) {
+                                for (int t = b.mid_end; t < b.n_tiles; ++t) {
+                                    const int kv_end = b.k_begin + t * bk + bk - 1;
+                                    EXPECT_TRUE(kv_end > pos_min);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Degenerate empty range
+            const auto empty = ink::muse_glimmer_fa2_v2_phase_bounds(64, 64, 0, 0, 64);
+            EXPECT_EQ(empty.n_tiles, 0);
+            EXPECT_EQ(empty.mid_end, 0);
+        }
+
+        // 5. muse_glimmer_prefill_attn_fused_quant_eligible guard
+        {
+            EXPECT_TRUE(ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 32, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, false, true, true, true)); // kvqsa active only for T<=16
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                false, true, 2048, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, false, 2048, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 31, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 64, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 0, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4000, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, true, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, false, false, false, false));
+        }
+    });
+    run_test("muse_glimmer_long_prefill_l6_helpers", []() {
+        // 1. Env parsing defaults: all OFF at PF=0..3, PF=4 keeps mlp_slice=1 & L6 OFF, PF=5 sets mlp_slice=0 & L6a/b/c ON
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(off0.mlp_slice, 0);
+            EXPECT_TRUE(!off0.lt_autotune);
+            EXPECT_TRUE(!off0.qkvg_zero_copy_g);
+            EXPECT_TRUE(!off0.fused_gate_up);
+            EXPECT_TRUE(!off0.qkvg_inplace_q);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            const auto off3 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                3, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!off3.any_enabled());
+
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf4.mlp_slice, 1);
+            EXPECT_TRUE(!pf4.lt_autotune && !pf4.qkvg_zero_copy_g && !pf4.fused_gate_up && !pf4.qkvg_inplace_q);
+
+            const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5.mlp_slice, 0);
+            EXPECT_TRUE(pf5.swiz_fast && pf5.fused_qkvg && pf5.last_layer_m1);
+            EXPECT_TRUE(pf5.prefill_attn_fused_quant && pf5.prefill_fa2_v2_mode == 1);
+            EXPECT_TRUE(pf5.lt_autotune && pf5.qkvg_zero_copy_g && pf5.fused_gate_up && pf5.qkvg_inplace_q);
+
+            // Explicit overrides under PF=5
+            const auto pf5_slice6 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, "6", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5_slice6.mlp_slice, 6);
+            const auto pf5_no_l6a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!pf5_no_l6a.lt_autotune && pf5_no_l6a.qkvg_zero_copy_g && pf5_no_l6a.fused_gate_up && pf5_no_l6a.qkvg_inplace_q);
+            const auto pf5_no_l6b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr, nullptr);
+            EXPECT_TRUE(pf5_no_l6b.lt_autotune && !pf5_no_l6b.qkvg_zero_copy_g && pf5_no_l6b.fused_gate_up && !pf5_no_l6b.qkvg_inplace_q);
+            const auto pf5_no_l6c = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(pf5_no_l6c.lt_autotune && pf5_no_l6c.qkvg_zero_copy_g && !pf5_no_l6c.fused_gate_up && pf5_no_l6c.qkvg_inplace_q);
+            const auto pf5_no_l6d = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_l6d.lt_autotune && pf5_no_l6d.qkvg_zero_copy_g && pf5_no_l6d.fused_gate_up && !pf5_no_l6d.qkvg_inplace_q);
+
+            // Individual standalone opt-in at PF=0
+            const auto solo_l6a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr, nullptr);
+            EXPECT_TRUE(solo_l6a.lt_autotune && !solo_l6a.qkvg_zero_copy_g && !solo_l6a.fused_gate_up && !solo_l6a.qkvg_inplace_q && solo_l6a.any_enabled());
+            const auto solo_l6b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr);
+            EXPECT_TRUE(!solo_l6b.lt_autotune && solo_l6b.qkvg_zero_copy_g && !solo_l6b.fused_gate_up && !solo_l6b.qkvg_inplace_q && solo_l6b.any_enabled());
+            const auto solo_l6c = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(!solo_l6c.lt_autotune && !solo_l6c.qkvg_zero_copy_g && solo_l6c.fused_gate_up && !solo_l6c.qkvg_inplace_q && solo_l6c.any_enabled());
+            const auto solo_l6d = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_l6d.lt_autotune && !solo_l6d.qkvg_zero_copy_g && !solo_l6d.fused_gate_up && solo_l6d.qkvg_inplace_q && solo_l6d.any_enabled());
+        }
+
+        // 2. L6a: cublasLt autotune guard (CUDA graph capture safety + M_pad threshold)
+        {
+            EXPECT_TRUE(ink::muse_glimmer_lt_autotune_eligible(true, 128, true, false));
+            EXPECT_TRUE(ink::muse_glimmer_lt_autotune_eligible(true, 4096, true, false));
+            EXPECT_TRUE(!ink::muse_glimmer_lt_autotune_eligible(false, 4096, true, false));
+            EXPECT_TRUE(!ink::muse_glimmer_lt_autotune_eligible(true, 112, true, false));
+            EXPECT_TRUE(!ink::muse_glimmer_lt_autotune_eligible(true, 64, true, false));
+            EXPECT_TRUE(!ink::muse_glimmer_lt_autotune_eligible(true, 4096, false, false));
+            EXPECT_TRUE(!ink::muse_glimmer_lt_autotune_eligible(true, 4096, true, true)); // NEVER during graph capture
+        }
+
+        // 3. L6b: zero-copy G eligibility guard
+        {
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 32, 128, false, false, false, false, true));
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 4096, 128, false, false, true, true, true)); // kvqsa sparse only for T<=16
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                false, true, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, false, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 31, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 4096, 64, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 4096, 128, true, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 4096, 128, false, true, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 16, 128, false, false, true, true, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_zero_copy_g_eligible(
+                true, true, 4096, 128, false, false, false, false, false)); // legacy tc_kernel fallback blocked
+
+            // L6d: in-place Q eligibility guard
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 32, 128, false, false, false, false, true));
+            EXPECT_TRUE(ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, false, true, true, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                false, true, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, false, 4096, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 31, 128, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 64, false, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, true, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, true, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 16, 128, false, false, true, true, true));
+            EXPECT_TRUE(!ink::muse_glimmer_qkvg_inplace_q_eligible(
+                true, true, 4096, 128, false, false, false, false, false));
+        }
+
+        // 4. L6c: W_gate_up layout, swizzle sub-pointer identity, and pair alpha_ref edge cases
+        {
+            EXPECT_TRUE(ink::muse_glimmer_fused_gate_up_load_eligible(true, true, 19968, 6656));
+            EXPECT_TRUE(ink::muse_glimmer_fused_gate_up_load_eligible(true, true, 9984, 6656)); // TP=2
+            EXPECT_TRUE(!ink::muse_glimmer_fused_gate_up_load_eligible(false, true, 19968, 6656));
+            EXPECT_TRUE(!ink::muse_glimmer_fused_gate_up_load_eligible(true, false, 19968, 6656));
+            EXPECT_TRUE(!ink::muse_glimmer_fused_gate_up_load_eligible(true, true, 19904, 6656)); // not 128-aligned
+            EXPECT_TRUE(!ink::muse_glimmer_fused_gate_up_load_eligible(true, true, 19968, 6624)); // not 64-aligned
+
+            const auto lay = ink::muse_glimmer_fused_gate_up_layout(19968, 6656);
+            EXPECT_EQ(lay.N_total, 39936);
+            EXPECT_EQ(lay.gate_fp4_off, 0u);
+            EXPECT_EQ(lay.up_fp4_off, 19968u * 3328u);
+            EXPECT_EQ(lay.gate_sc_off, 0u);
+            EXPECT_EQ(lay.up_sc_off, 19968u * 416u);
+            EXPECT_EQ(lay.total_fp4_bytes, 39936u * 3328u);
+            EXPECT_EQ(lay.total_sc_bytes, 39936u * 416u);
+
+            const auto bad = ink::muse_glimmer_fused_gate_up_layout(19904, 6656);
+            EXPECT_EQ(bad.N_total, 0);
+
+            // Exact swizzle sub-pointer identity for both gate [0..I-1] and up [I..2I-1]
+            const int I = 19968, D = 6656, K_s = D >> 4;
+            for (int r : {0, 1, 31, 32, 63, 64, 95, 96, 127, 128, 9983, I - 1}) {
+                for (int col : {0, 1, 2, 3, 4, 207, K_s - 1}) {
+                    EXPECT_EQ(
+                        lay.gate_sc_off + ink::muse_glimmer_nvfp4_swizzle_idx_host(r, col, K_s),
+                        ink::muse_glimmer_nvfp4_swizzle_idx_host(r, col, K_s));
+                    EXPECT_EQ(
+                        lay.up_sc_off + ink::muse_glimmer_nvfp4_swizzle_idx_host(r, col, K_s),
+                        ink::muse_glimmer_nvfp4_swizzle_idx_host(I + r, col, K_s));
+                }
+            }
+
+            // alpha_ref edge cases: normal ratio <= 64x, >64x skew, zeros, non-finite
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(1.2e-4f, 1.5e-4f), 1.2e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(1.0e-4f, 64.0e-4f), 1.0e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(1.0e-4f, 65.0e-4f), 65.0e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(0.0f, 2.5e-4f), 2.5e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(2.5e-4f, 0.0f), 2.5e-4f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(0.0f, 0.0f), 1.0f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(std::nanf(""), 0.0f), 1.0f);
+            EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(std::nanf(""), 3.0e-4f), 3.0e-4f);
+        }
+    });
+    run_test("muse_glimmer_long_prefill_wave5_helpers", []() {
+        // 1. Wave 5 env parsing & defaults: LT_AUTOTUNE=0/1/2, GPU_SAMPLE=0/1, CPU_TOPK64 auto-ON at PF>=5
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(off0.lt_autotune_level, 0);
+            EXPECT_TRUE(!off0.lt_autotune);
+            EXPECT_TRUE(!off0.prefill_gpu_sample);
+            EXPECT_TRUE(!off0.prefill_cpu_topk64);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf4.lt_autotune_level, 0);
+            EXPECT_TRUE(!pf4.lt_autotune);
+            EXPECT_TRUE(!pf4.prefill_gpu_sample);
+            EXPECT_TRUE(!pf4.prefill_cpu_topk64);
+
+            const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5.lt_autotune_level, 2);
+            EXPECT_TRUE(pf5.lt_autotune);
+            EXPECT_TRUE(pf5.prefill_gpu_sample);
+            EXPECT_TRUE(pf5.prefill_cpu_topk64);
+
+            // Explicit overrides at PF=5
+            const auto pf5_lt0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "0", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5_lt0.lt_autotune_level, 0);
+            EXPECT_TRUE(!pf5_lt0.lt_autotune);
+
+            const auto pf5_lt1 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "1", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5_lt1.lt_autotune_level, 1);
+            EXPECT_TRUE(pf5_lt1.lt_autotune);
+
+            const auto pf5_no_gpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(!pf5_no_gpu.prefill_gpu_sample);
+            EXPECT_TRUE(pf5_no_gpu.prefill_cpu_topk64);
+
+            const auto pf5_no_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_cpu.prefill_gpu_sample);
+            EXPECT_TRUE(!pf5_no_cpu.prefill_cpu_topk64);
+
+            // Standalone opt-ins at PF=0
+            const auto solo_lt1 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "1", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt1.lt_autotune_level, 1);
+            EXPECT_TRUE(solo_lt1.lt_autotune && solo_lt1.any_enabled());
+
+            const auto solo_lt2 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "2", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt2.lt_autotune_level, 2);
+            EXPECT_TRUE(solo_lt2.lt_autotune && solo_lt2.any_enabled());
+
+            const auto solo_lt_hi = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "7", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt_hi.lt_autotune_level, 2);
+
+            const auto solo_gpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(solo_gpu.prefill_gpu_sample && !solo_gpu.prefill_cpu_topk64 && solo_gpu.any_enabled());
+
+            const auto solo_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_cpu.prefill_gpu_sample && solo_cpu.prefill_cpu_topk64 && solo_cpu.any_enabled());
+
+            const auto bad_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "2");
+            EXPECT_TRUE(!bad_cpu.prefill_cpu_topk64);
+        }
+
+        // 2. Solo prefill GPU sample eligibility guards + server SFINAE compat trait
+        {
+            const int V = 202048;
+            EXPECT_TRUE(ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 8, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(false, 1, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 2, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, true, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 0, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, 0, 0, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V - 1, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 20.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 0.0f, false));
+
+            struct PlainModel {};
+            struct SoloGpuSampleModel {
+                bool enabled = false;
+                int calls = 0;
+                bool supports_solo_prefill_gpu_sample() const { return enabled; }
+                bool forward_prefill_sample_solo(
+                    const int32_t*, int, int, float, float, int, float,
+                    std::mt19937&, int, int32_t& out_tok) {
+                    ++calls;
+                    out_tok = 777;
+                    return true;
+                }
+            };
+            PlainModel pm;
+            SoloGpuSampleModel sm;
+            std::mt19937 rng(123u);
+            const int32_t tok_in[2] = {1, 2};
+            int32_t out_tok = -1;
+            EXPECT_TRUE(!ink::try_forward_prefill_sample_solo_compat(
+                pm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(out_tok, -1);
+            EXPECT_TRUE(!ink::try_forward_prefill_sample_solo_compat(
+                sm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(sm.calls, 0);
+            sm.enabled = true;
+            EXPECT_TRUE(ink::try_forward_prefill_sample_solo_compat(
+                sm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(sm.calls, 1);
+            EXPECT_EQ(out_tok, 777);
+        }
+
+        // 3. L1 4-byte coalesced out_sc_swiz alignment & contiguous bytes for all (r, 4*tk + 0..3)
+        {
+            for (int D : {6656, 576}) {
+                const int K_s = D >> 4;
+                EXPECT_EQ(K_s & 3, 0);
+                const int n_tk = K_s >> 2;
+                for (int r = 0; r < 256; ++r) {
+                    for (int tk = 0; tk < n_tk; ++tk) {
+                        const size_t base = ink::muse_glimmer_nvfp4_swizzle_idx_host(r, 4 * tk + 0, K_s);
+                        EXPECT_EQ(base & 3u, 0u);
+                        for (int j = 1; j < 4; ++j) {
+                            EXPECT_EQ(
+                                ink::muse_glimmer_nvfp4_swizzle_idx_host(r, 4 * tk + j, K_s),
+                                base + static_cast<size_t>(j));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    run_test("muse_glimmer_t1_q16_exact_attn_policies_and_ieee_oracle", []() {
+        // Mode 5 (Q16 bit-exact) MUST match Mode 0/1 split schedule across SWA, Full, eager, and Graph.
+        for (int pos : {0, 127, 511, 1023, 2047, 4095, 8191}) {
+            for (int swa : {0, 2048}) {
+                for (bool dev_pos : {false, true}) {
+                    const int s0 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 0);
+                    const int s1 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 1);
+                    const int s5 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 32, 5);
+                    EXPECT_EQ(s5, s0);
+                    EXPECT_EQ(s5, s1);
+
+                    // Mode 6 (Q16 S=48) MUST match Mode 3 split schedule across all configs.
+                    const int s3 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 48, 3);
+                    const int s6 = ink::muse_glimmer_gqa_splitk_t1_num_splits(2, pos, swa, dev_pos, true, 48, 6);
+                    EXPECT_EQ(s6, s3);
+                }
+            }
+        }
+        // Verify Graph (has_device_pos=true) exact split counts:
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 32, 5), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 32, 5), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, 6), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 4095, 0, true, true, 48, 6), 48);
+
+        // Verify bit-for-bit IEEE-754 equivalence of the 1-expf / zero-rescale online softmax step
+        // against the original 2-expf formulation (including ties, monotonic spikes, zeros, -0.0f).
+        auto f32_bits = [](float x) -> uint32_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        std::mt19937 rng(20261230u);
+        std::uniform_real_distribution<float> ddist(-12.0f, 12.0f);
+        std::uniform_real_distribution<float> vdist(-2.0f, 2.0f);
+        for (int trial = 0; trial < 16; ++trial) {
+            float m_ref = -std::numeric_limits<float>::max(), l_ref = 0.0f, o_ref = 0.0f;
+            float m_opt = -std::numeric_limits<float>::max(), l_opt = 0.0f, o_opt = 0.0f;
+            for (int t = 0; t < 512; ++t) {
+                float dot = (trial == 0) ? (float)t * 0.05f
+                          : (trial == 1) ? 3.5f
+                          : (trial == 2 && t == 0) ? -0.0f
+                          : ddist(rng);
+                float v = (trial == 2 && t == 0) ? -0.0f : vdist(rng);
+                // Original 2-expf reference
+                const float m_new = std::fmax(m_ref, dot);
+                const float a_ref = (l_ref > 0.0f) ? std::exp(m_ref - m_new) : 0.0f;
+                const float p_ref = std::exp(dot - m_new);
+                l_ref = l_ref * a_ref + p_ref;
+                o_ref = std::fma(p_ref, v, o_ref * a_ref);
+                m_ref = m_new;
+
+                // Optimized 1-expf / zero-rescale path
+                if (l_opt > 0.0f && dot <= m_opt && std::isfinite(m_opt)) {
+                    const float p = std::exp(dot - m_opt);
+                    l_opt = l_opt + p;
+                    o_opt = std::fma(p, v, o_opt);
+                } else if (l_opt > 0.0f && dot > m_opt && std::isfinite(dot)) {
+                    const float alpha = std::exp(m_opt - dot);
+                    l_opt = l_opt * alpha + 1.0f;
+                    o_opt = std::fma(1.0f, v, o_opt * alpha);
+                    m_opt = dot;
+                } else {
+                    const float mn = std::fmax(m_opt, dot);
+                    const float al = (l_opt > 0.0f) ? std::exp(m_opt - mn) : 0.0f;
+                    const float p = std::exp(dot - mn);
+                    l_opt = l_opt * al + p;
+                    o_opt = std::fma(p, v, o_opt * al);
+                    m_opt = mn;
+                }
+                EXPECT_EQ(f32_bits(m_ref), f32_bits(m_opt));
+                EXPECT_EQ(f32_bits(l_ref), f32_bits(l_opt));
+                EXPECT_EQ(f32_bits(o_ref), f32_bits(o_opt));
+            }
+        }
+        // Non-finite dot values (NaN, +Inf, -Inf) must fall through cleanly and match reference.
+        for (float bad_dot : {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()}) {
+            float m_r = 1.25f, l_r = 2.0f, o_r = 0.5f;
+            float m_o = 1.25f, l_o = 2.0f, o_o = 0.5f;
+            const float v = 0.75f;
+            const float mn_r = std::fmax(m_r, bad_dot);
+            const float al_r = std::exp(m_r - mn_r);
+            const float p_r = std::exp(bad_dot - mn_r);
+            l_r = l_r * al_r + p_r;
+            o_r = std::fma(p_r, v, o_r * al_r);
+            m_r = mn_r;
+
+            if (l_o > 0.0f && bad_dot <= m_o && std::isfinite(m_o)) {
+                const float p = std::exp(bad_dot - m_o);
+                l_o = l_o + p;
+                o_o = std::fma(p, v, o_o);
+            } else if (l_o > 0.0f && bad_dot > m_o && std::isfinite(bad_dot)) {
+                const float al = std::exp(m_o - bad_dot);
+                l_o = l_o * al + 1.0f;
+                o_o = std::fma(1.0f, v, o_o * al);
+                m_o = bad_dot;
+            } else {
+                const float mn = std::fmax(m_o, bad_dot);
+                const float al = (l_o > 0.0f) ? std::exp(m_o - mn) : 0.0f;
+                const float p = std::exp(bad_dot - mn);
+                l_o = l_o * al + p;
+                o_o = std::fma(p, v, o_o * al);
+                m_o = mn;
+            }
+            EXPECT_EQ(std::isnan(m_r), std::isnan(m_o));
+            EXPECT_EQ(std::isnan(l_r), std::isnan(l_o));
+            EXPECT_EQ(std::isnan(o_r), std::isnan(o_o));
+            if (!std::isnan(m_r)) EXPECT_EQ(f32_bits(m_r), f32_bits(m_o));
+            if (!std::isnan(l_r)) EXPECT_EQ(f32_bits(l_r), f32_bits(l_o));
+            if (!std::isnan(o_r)) EXPECT_EQ(f32_bits(o_r), f32_bits(o_o));
+        }
+    });
+    run_test("muse_glimmer_w4a4_tc_batch_decode_modes_and_eligibility", []() {
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("1x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("2"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("3"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("4"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("5"), 5);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("6"), 6);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("7"), 7);
+        EXPECT_EQ(ink::muse_glimmer_parse_ffn_w4a4_tc_mode("9"), 7);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_ffn_w4a4_tc("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("2"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("3"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("4"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("5"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("6"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("7"));
+
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode(nullptr), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode(""), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("false"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("static"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("2"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("dyn"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("dynamic"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("9"), 2);
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(nullptr));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_w4a4_act_scale("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale("2"));
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(false, 0.01f, 64.0f), 1.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 64.0f), 64.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 16.0f), 16.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0625f, 64.0f), 16.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 1e-6f, 64.0f), 1024.0f);
+        EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 1000.0f, 64.0f), 0.015625f);
+
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(3, true, 16, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(4, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(5, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(6, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(7, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(1, true, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, false, 8, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 1, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 17, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 4096, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(2, true, 8, 6656, 4000));
+
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(4, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(5, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(ink::muse_glimmer_qkvg_w4a4_tc_eligible(6, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(7, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(2, true, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, false, 8, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 1, 6656, 4096, 256));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(3, true, 8, 6600, 4096, 256));
+
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(5, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(6, true, 8, 131072, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(7, true, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(3, true, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, false, 8, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 1, 131072, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(4, true, 8, 131072, 6528));
+    });
+    run_test("muse_glimmer_unified_no1_coexistence_pf5_tc7_q16", []() {
+        // 1. Strict default-OFF invariant across all three #1 optimization tracks
+        const int pf_def = ink::muse_glimmer_parse_prefill_fast_mode(nullptr);
+        const int tc_def = ink::muse_glimmer_parse_ffn_w4a4_tc_mode(nullptr);
+        const auto t1_def = ink::muse_glimmer_t1_exact_resolve(0, -1, -1, -1);
+        const auto lp_def = ink::muse_glimmer_long_prefill_opts_resolve(pf_def, -1, -1, -1, -1);
+        EXPECT_EQ(pf_def, 0);
+        EXPECT_EQ(tc_def, 0);
+        EXPECT_EQ(t1_def.attn_fast, 0);
+        EXPECT_TRUE(!lp_def.any_enabled());
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, t1_def.attn_fast));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc_def > 0, true, 8, 6656, 24960));
+
+        // 2. Simultaneous opt-in: PF=5 + TC=7 (act_scale=2) + ATTN_FAST=6 all parse & activate cleanly
+        const int pf = ink::muse_glimmer_parse_prefill_fast_mode("5");
+        const int tc = ink::muse_glimmer_parse_ffn_w4a4_tc_mode("7");
+        const int act_sc = ink::muse_glimmer_parse_w4a4_act_scale_mode("2");
+        const auto t1 = ink::muse_glimmer_t1_exact_resolve(0, 6, -1, -1);
+        const auto lp = ink::muse_glimmer_long_prefill_opts_resolve(pf, -1, -1, -1, -1);
+        EXPECT_EQ(pf, 5);
+        EXPECT_EQ(tc, 7);
+        EXPECT_EQ(act_sc, 2);
+        EXPECT_EQ(t1.attn_fast, 6);
+        EXPECT_TRUE(lp.swiz_fast);
+        EXPECT_TRUE(lp.fused_qkvg);
+        EXPECT_TRUE(lp.fused_gate_up);
+        EXPECT_TRUE(lp.last_layer_m1);
+        EXPECT_TRUE(lp.prefill_attn_fused_quant);
+        EXPECT_EQ(lp.prefill_fa2_v2_mode, 1);
+        EXPECT_EQ(lp.lt_autotune_level, 2);
+        EXPECT_EQ(lp.mlp_slice, 0);
+        EXPECT_TRUE(lp.lt_autotune);
+        EXPECT_TRUE(lp.qkvg_zero_copy_g);
+        EXPECT_TRUE(lp.qkvg_inplace_q);
+
+        // 3. Regime disjointness & zero conflict across T=1, B=2..16 decode, and T>16 prefill:
+        //    - T=1 decode: ATTN_FAST=6 Q16 active (S=48); W4A4 TC=7 inactive (B<2)
+        EXPECT_TRUE(ink::muse_glimmer_t1_attn_use_q16(1, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_EQ(ink::muse_glimmer_cuda_attn_splitk_max_splits(t1.attn_fast), 48);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_t1_num_splits(2, 2047, 2048, true, true, 48, t1.attn_fast), 48);
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 1, 6656, 24960));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 1, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 1, 202048, 6656));
+
+        //    - B=8 batch decode: W4A4 TC=7 (FFN + O + LM_head, non-QKVG) active; T1 Q16 inactive (T>1)
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(8, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_TRUE(ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 8, 6656, 24960));
+        EXPECT_TRUE(ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 8, 6656, 4096));
+        EXPECT_TRUE(ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 8, 202048, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_qkvg_w4a4_tc_eligible(tc, true, 8, 6656, 4096, 256));
+
+        //    - T=256 long prefill: PF=5 active (fused norm+swiz blk16=416, fused GateUp/QKVG); W4A4 TC=7 & T1 Q16 inactive
+        EXPECT_TRUE(!ink::muse_glimmer_t1_attn_use_q16(256, 32, 2, 128, 2048, t1.attn_fast));
+        EXPECT_TRUE(!ink::muse_glimmer_ffn_w4a4_tc_eligible(tc > 0, true, 256, 6656, 24960));
+        EXPECT_TRUE(!ink::muse_glimmer_o_w4a4_tc_eligible(tc, true, 256, 6656, 4096));
+        EXPECT_TRUE(!ink::muse_glimmer_lm_head_w4a4_tc_eligible(tc, true, 256, 202048, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_prefill_fused_norm_swiz_eligible(pf, 6656));
+        EXPECT_EQ(ink::muse_glimmer_prefill_norm_blk16_bdim(lp.swiz_fast, 6656), 416);
+        EXPECT_TRUE(ink::muse_glimmer_fused_gate_up_load_eligible(lp.fused_gate_up, true, 24960, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_fused_qkvg_load_eligible(lp.fused_qkvg, true, true, 4096, 256, 6656));
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

@@ -120,7 +120,8 @@ void launch_dflash2_select_path(
     const int32_t* d_anchor_tok, const float* top_vals, const int32_t* top_ids,
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
     int32_t* out_tok, int nd, int rank, cudaStream_t stream,
-    const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* out_q = nullptr);
+    const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* out_q = nullptr,
+    bool parallel_k = false);
 
 std::vector<int32_t> build_hot_draft_vocab_map(
     int vocab_size, int hot_size,
