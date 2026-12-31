@@ -1174,6 +1174,213 @@ void test_w4c_ffn_w4a4_tc_multiwarp(cudaStream_t st, std::mt19937& rng) {
                 cudaFree(d_sm); cudaFree(d_sm_fp4); cudaFree(d_sm_sc); cudaFree(d_sm_o1); cudaFree(d_sm_o64);
             }
 
+            // Dynamic per-row two-level NVFP4 (act_scale=2): mixed magnitudes across rows
+            // (row 0 = 0.004 tiny O_proj scale, row 1 = 400.0 huge outlier scale, row 2 = exact 0.0,
+            //  row 3..M-1 = 1.0 normal) -> zero underflow, zero clipping, zero NaN, and exact fused
+            // Split-K -> PostNorm+PreNorm -> dynamic next_norm_inv_alpha non-aliasing handoff!
+            {
+                auto h_mix = rand_bf16((size_t)M * I, rng, 1.0f);
+                for (int k = 0; k < I; ++k) {
+                    h_mix[(size_t)0 * I + k] = __float2bfloat16(__bfloat162float(h_mix[(size_t)0 * I + k]) * 0.004f);
+                    if (M > 1) h_mix[(size_t)1 * I + k] = __float2bfloat16(__bfloat162float(h_mix[(size_t)1 * I + k]) * 400.0f);
+                    if (M > 2) h_mix[(size_t)2 * I + k] = __float2bfloat16(0.0f);
+                }
+                auto ref_mix = cpu_nvfp4_gemm_f32(h_mix, wal_f, wal_s, gsd, M, N_al, I);
+                std::vector<__nv_bfloat16> ref_mix_bf(ref_mix.size());
+                for (size_t idx = 0; idx < ref_mix.size(); ++idx) ref_mix_bf[idx] = __float2bfloat16(ref_mix[idx]);
+
+                auto* d_mix = dev_alloc_copy(h_mix);
+                uint8_t *d_m_fp4 = nullptr, *d_m_sc = nullptr;
+                __nv_bfloat16 *d_m_sk4 = nullptr, *d_m_sk1 = nullptr;
+                float *d_inv_a = nullptr, *d_inv_b = nullptr, *d_inv_ref = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_m_fp4, (size_t)M * (I / 2)));
+                CHECK_CUDA(cudaMalloc(&d_m_sc, (size_t)M * (I / 16)));
+                CHECK_CUDA(cudaMalloc(&d_m_sk4, (size_t)M * N_al * 2));
+                CHECK_CUDA(cudaMalloc(&d_m_sk1, (size_t)M * N_al * 2));
+                CHECK_CUDA(cudaMalloc(&d_inv_a, 16u * sizeof(float)));
+                CHECK_CUDA(cudaMalloc(&d_inv_b, 16u * sizeof(float)));
+                CHECK_CUDA(cudaMalloc(&d_inv_ref, 16u * sizeof(float)));
+
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_mix, d_m_fp4, d_m_sc, M, I, st, 1.0f, d_inv_a);
+                // Test standalone SK=4 reduce with row_scale
+                ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                    d_m_fp4, d_m_sc, dwal_f, dwal_s, gsd, d_m_sk4, d_sk_buf, sk_floats, M, N_al, I, st, nullptr, d_inv_a);
+                // Test SK=1 direct epilogue with row_scale
+                ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                    d_m_fp4, d_m_sc, dwal_f, dwal_s, gsd, d_m_sk1, nullptr, 0, M, N_al, I, st, nullptr, d_inv_a);
+                // Test fused SK=4 -> post_norm_res_pre_norm_splitk (sk_row_scale = d_inv_a, next_norm_inv_alpha = d_inv_b)
+                int dyn_unred_sk = 0;
+                ink::launch_mg_nvfp4_w4a4_tc_gemm(
+                    d_m_fp4, d_m_sc, dwal_f, dwal_s, gsd, d_m_sk4, d_sk_buf, sk_floats, M, N_al, I, st, &dyn_unred_sk, d_inv_a);
+                REQUIRE(dyn_unred_sk == 4);
+                CHECK_CUDA(cudaMemcpy(d_res_ref, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_res_fus, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+                ink::launch_mg_post_norm_res_pre_norm(
+                    d_m_sk4, d_pw, d_res_ref, d_nw, d_nr_ref, M, N_al, 1e-8f, 1e-5f, true, st);
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_nr_ref, d_fp4_ref, d_sc_ref, M, N_al, st, 1.0f, d_inv_ref);
+                ink::launch_mg_post_norm_res_pre_norm_splitk(
+                    d_sk_buf, dyn_unred_sk, gsd, d_pw, d_res_fus, d_nw, nullptr, M, N_al, 1e-8f, 1e-5f, true, st,
+                    nullptr, nullptr, d_fp4_fus, d_sc_fus, 1.0f, d_inv_a, d_inv_b);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                std::vector<__nv_bfloat16> hsk4((size_t)M * N_al), hsk1((size_t)M * N_al);
+                CHECK_CUDA(cudaMemcpy(hsk4.data(), d_m_sk4, hsk4.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hsk1.data(), d_m_sk1, hsk1.size() * 2, cudaMemcpyDeviceToHost));
+                for (int r = 0; r < M; ++r) {
+                    std::vector<__nv_bfloat16> rr(ref_mix_bf.begin() + (size_t)r * N_al, ref_mix_bf.begin() + (size_t)(r + 1) * N_al);
+                    std::vector<__nv_bfloat16> o4(hsk4.begin() + (size_t)r * N_al, hsk4.begin() + (size_t)(r + 1) * N_al);
+                    std::vector<__nv_bfloat16> o1(hsk1.begin() + (size_t)r * N_al, hsk1.begin() + (size_t)(r + 1) * N_al);
+                    if (r == 2) {
+                        for (int j = 0; j < N_al; ++j) {
+                            REQUIRE(__bfloat162float(o4[j]) == 0.0f);
+                            REQUIRE(__bfloat162float(o1[j]) == 0.0f);
+                        }
+                    } else {
+                        const double c4 = bf16_cosine_sim(rr, o4);
+                        const double c1 = bf16_cosine_sim(rr, o1);
+                        REQUIRE(c4 > 0.990 && c1 > 0.990);
+                    }
+                }
+                // Fused PostNorm+PreNorm dynamic quant must match standalone dynamic quant bit-for-bit!
+                CHECK_CUDA(cudaMemcpy(hf0.data(), d_fp4_ref, hf0.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hf1.data(), d_fp4_fus, hf1.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs0.data(), d_sc_ref, hs0.size(), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs1.data(), d_sc_fus, hs1.size(), cudaMemcpyDeviceToHost));
+                std::vector<float> h_inv_b(M), h_inv_ref(M);
+                CHECK_CUDA(cudaMemcpy(h_inv_b.data(), d_inv_b, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_inv_ref.data(), d_inv_ref, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost));
+                REQUIRE(hf0 == hf1);
+                REQUIRE(hs0 == hs1);
+                for (int r = 0; r < M; ++r) {
+                    REQUIRE(h_inv_b[r] == h_inv_ref[r]);
+                }
+                // Also verify non-splitk launch_mg_post_norm_res_pre_norm with next_norm_inv_alpha != nullptr
+                CHECK_CUDA(cudaMemcpy(d_res_fus, h_res.data(), h_res.size() * 2, cudaMemcpyHostToDevice));
+                ink::launch_mg_post_norm_res_pre_norm(
+                    d_m_sk4, d_pw, d_res_fus, d_nw, nullptr, M, N_al, 1e-8f, 1e-5f, true, st,
+                    nullptr, nullptr,
+                    false, nullptr, nullptr, 0, 0, nullptr, false, false,
+                    d_fp4_fus, d_sc_fus, 1.0f, d_inv_b);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                std::vector<float> h_inv_ns(M);
+                CHECK_CUDA(cudaMemcpy(h_inv_ns.data(), d_inv_b, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < M; ++r) {
+                    REQUIRE(std::isfinite(h_inv_ns[r]) && h_inv_ns[r] > 0.0f);
+                    REQUIRE(std::fabs(h_inv_ns[r] - h_inv_ref[r]) <= 0.01f * std::max(h_inv_ref[r], 1e-6f));
+                }
+
+                // Also verify two-pass dynamic quantizer (K=6656 > 4096) + QKVG + lm_head + GateUp BN32 (SK1 & SK2) with row_scale!
+                const int K_big = 6656;
+                auto h_big = rand_bf16((size_t)M * K_big, rng, 1.0f);
+                for (int k = 0; k < K_big; ++k) {
+                    h_big[(size_t)0 * K_big + k] = __float2bfloat16(__bfloat162float(h_big[(size_t)0 * K_big + k]) * 0.005f);
+                    if (M > 1) h_big[(size_t)1 * K_big + k] = __float2bfloat16(__bfloat162float(h_big[(size_t)1 * K_big + k]) * 300.0f);
+                }
+                auto* d_big = dev_alloc_copy(h_big);
+                uint8_t *d_bfp4 = nullptr, *d_bsc = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_bfp4, (size_t)M * (K_big / 2)));
+                CHECK_CUDA(cudaMalloc(&d_bsc, (size_t)M * (K_big / 16)));
+                ink::launch_mg_quant_bf16_to_nvfp4_rowwise(d_big, d_bfp4, d_bsc, M, K_big, st, 1.0f, d_inv_a);
+                std::vector<uint8_t> wlm_f, wlm_s, wu2_f, wu2_s;
+                const float gslm = 0.02f;
+                const float gsu2 = 0.015f;
+                const int V_t = 192;
+                rand_nvfp4(V_t, K_big, rng, wlm_f, wlm_s);
+                rand_nvfp4(V_t, K_big, rng, wu2_f, wu2_s);
+                auto ref_lm = cpu_nvfp4_gemm_f32(h_big, wlm_f, wlm_s, gslm, M, V_t, K_big);
+                auto ref_u2 = cpu_nvfp4_gemm_f32(h_big, wu2_f, wu2_s, gsu2, M, V_t, K_big);
+                auto *dwlm_f = dev_alloc_copy(wlm_f), *dwlm_s = dev_alloc_copy(wlm_s);
+                auto *dwu2_f = dev_alloc_copy(wu2_f), *dwu2_s = dev_alloc_copy(wu2_s);
+                float* d_lm_out = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_lm_out, (size_t)M * V_t * sizeof(float)));
+                ink::launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
+                    d_bfp4, d_bsc, dwlm_f, dwlm_s, gslm, 1.0f, 0.0f, d_lm_out, M, V_t, K_big, st, d_inv_a);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                std::vector<float> h_lm_out((size_t)M * V_t);
+                CHECK_CUDA(cudaMemcpy(h_lm_out.data(), d_lm_out, h_lm_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < M; ++r) {
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (int v = 0; v < V_t; ++v) {
+                        const double a = ref_lm[(size_t)r * V_t + v];
+                        const double b = h_lm_out[(size_t)r * V_t + v];
+                        dot += a * b; na += a * a; nb += b * b;
+                    }
+                    const double cos_lm = dot / std::sqrt(std::max(1e-30, na * nb));
+                    REQUIRE(cos_lm > 0.990);
+                }
+
+                // Also verify QKVG and GateUp BN32 (SK1 & SK2) with dynamic row_scale (d_inv_a)
+                __nv_bfloat16 *d_q_t = nullptr, *d_k_t = nullptr, *d_v_t = nullptr, *d_g_t = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_q_t, (size_t)M * V_t * 2));
+                CHECK_CUDA(cudaMalloc(&d_k_t, (size_t)M * V_t * 2));
+                CHECK_CUDA(cudaMalloc(&d_v_t, (size_t)M * V_t * 2));
+                CHECK_CUDA(cudaMalloc(&d_g_t, (size_t)M * V_t * 2));
+                ink::launch_mg_nvfp4_qkvg_w4a4_tc(
+                    d_bfp4, d_bsc,
+                    dwlm_f, dwlm_s, gslm, V_t, d_q_t,
+                    dwu2_f, dwu2_s, gsu2, V_t, d_k_t,
+                    dwlm_f, dwlm_s, gslm, V_t, d_v_t,
+                    dwu2_f, dwu2_s, gsu2, V_t, d_g_t,
+                    nullptr, 0, M, K_big, st, d_inv_a);
+                __nv_bfloat16 *d_gu1 = nullptr, *d_gu2 = nullptr;
+                float* d_gusk = nullptr;
+                const size_t gu_sk_floats = 4u * (size_t)M * (size_t)V_t;
+                CHECK_CUDA(cudaMalloc(&d_gu1, (size_t)M * V_t * 2));
+                CHECK_CUDA(cudaMalloc(&d_gu2, (size_t)M * V_t * 2));
+                CHECK_CUDA(cudaMalloc(&d_gusk, gu_sk_floats * sizeof(float)));
+                ink::launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
+                    nullptr, d_bfp4, d_bsc,
+                    dwlm_f, dwlm_s, gslm, dwu2_f, dwu2_s, gsu2,
+                    nullptr, nullptr, d_gu1, M, V_t, K_big, st, nullptr, 0, 1.0f, 1.0f, d_inv_a);
+                ink::launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
+                    nullptr, d_bfp4, d_bsc,
+                    dwlm_f, dwlm_s, gslm, dwu2_f, dwu2_s, gsu2,
+                    nullptr, nullptr, d_gu2, M, V_t, K_big, st, d_gusk, gu_sk_floats, 1.0f, 1.0f, d_inv_a);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                std::vector<__nv_bfloat16> hq_t((size_t)M * V_t), hk_t((size_t)M * V_t), hv_t((size_t)M * V_t), hg_t((size_t)M * V_t);
+                std::vector<__nv_bfloat16> hgu1((size_t)M * V_t), hgu2((size_t)M * V_t);
+                CHECK_CUDA(cudaMemcpy(hq_t.data(), d_q_t, hq_t.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hk_t.data(), d_k_t, hk_t.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hv_t.data(), d_v_t, hv_t.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hg_t.data(), d_g_t, hg_t.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hgu1.data(), d_gu1, hgu1.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hgu2.data(), d_gu2, hgu2.size() * 2, cudaMemcpyDeviceToHost));
+                std::vector<__nv_bfloat16> ref_lm_bf(ref_lm.size()), ref_u2_bf(ref_u2.size()), ref_sw_bf(ref_lm.size());
+                for (size_t idx = 0; idx < ref_lm.size(); ++idx) {
+                    const float g = ref_lm[idx];
+                    const float u = ref_u2[idx];
+                    ref_lm_bf[idx] = __float2bfloat16(g);
+                    ref_u2_bf[idx] = __float2bfloat16(u);
+                    ref_sw_bf[idx] = __float2bfloat16((g / (1.0f + std::exp(-g))) * u);
+                }
+                for (int r = 0; r < M; ++r) {
+                    std::vector<__nv_bfloat16> rq(ref_lm_bf.begin() + (size_t)r * V_t, ref_lm_bf.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> ru(ref_u2_bf.begin() + (size_t)r * V_t, ref_u2_bf.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> oq(hq_t.begin() + (size_t)r * V_t, hq_t.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> ok(hk_t.begin() + (size_t)r * V_t, hk_t.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> ov(hv_t.begin() + (size_t)r * V_t, hv_t.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> og(hg_t.begin() + (size_t)r * V_t, hg_t.begin() + (size_t)(r + 1) * V_t);
+                    REQUIRE(bf16_cosine_sim(rq, oq) > 0.990);
+                    REQUIRE(bf16_cosine_sim(ru, ok) > 0.990);
+                    REQUIRE(bf16_cosine_sim(rq, ov) > 0.990);
+                    REQUIRE(bf16_cosine_sim(ru, og) > 0.990);
+                    std::vector<__nv_bfloat16> rsw(ref_sw_bf.begin() + (size_t)r * V_t, ref_sw_bf.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> og1(hgu1.begin() + (size_t)r * V_t, hgu1.begin() + (size_t)(r + 1) * V_t);
+                    std::vector<__nv_bfloat16> og2(hgu2.begin() + (size_t)r * V_t, hgu2.begin() + (size_t)(r + 1) * V_t);
+                    REQUIRE(bf16_cosine_sim(rsw, og1) > 0.980);
+                    REQUIRE(bf16_cosine_sim(og1, og2) > 0.9999);
+                }
+                cudaFree(d_q_t); cudaFree(d_k_t); cudaFree(d_v_t); cudaFree(d_g_t);
+                cudaFree(d_gu1); cudaFree(d_gu2); cudaFree(d_gusk);
+                cudaFree(dwu2_f); cudaFree(dwu2_s);
+
+                cudaFree(d_big); cudaFree(d_bfp4); cudaFree(d_bsc);
+                cudaFree(dwlm_f); cudaFree(dwlm_s); cudaFree(d_lm_out);
+                cudaFree(d_mix); cudaFree(d_m_fp4); cudaFree(d_m_sc);
+                cudaFree(d_m_sk4); cudaFree(d_m_sk1);
+                cudaFree(d_inv_a); cudaFree(d_inv_b); cudaFree(d_inv_ref);
+            }
+
             cudaFree(dwal_f); cudaFree(dwal_s);
             cudaFree(d_pw); cudaFree(d_nw);
             cudaFree(d_res_ref); cudaFree(d_res_fus);

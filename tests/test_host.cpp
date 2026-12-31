@@ -50350,10 +50350,21 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("6"));
         EXPECT_TRUE(ink::muse_glimmer_parse_ffn_w4a4_tc("7"));
 
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode(nullptr), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode(""), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("false"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("static"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("2"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("dyn"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("dynamic"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_w4a4_act_scale_mode("9"), 2);
         EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(nullptr));
         EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale(""));
         EXPECT_TRUE(!ink::muse_glimmer_parse_w4a4_act_scale("0"));
         EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale("1"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_w4a4_act_scale("2"));
         EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(false, 0.01f, 64.0f), 1.0f);
         EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 64.0f), 64.0f);
         EXPECT_EQ(ink::muse_glimmer_w4a4_act_pre_scale(true, 0.0f, 16.0f), 16.0f);

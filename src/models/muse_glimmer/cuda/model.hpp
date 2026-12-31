@@ -206,7 +206,7 @@ public:
     bool use_gate_up_sk2 = false;
     int ffn_w4a4_tc_mode = 0;
     bool use_ffn_w4a4_tc = false;
-    bool use_w4a4_act_scale = true;
+    int w4a4_act_scale_mode = 2;
     int w4a4_input_scale_count_ = 0;
     int batch_decode_fast_mode = 0;
     int batch_attn_fast_mode = 0;
@@ -305,6 +305,8 @@ public:
     uint8_t* d_ffn_x_sc = nullptr;
     uint8_t* d_ffn_act_fp4 = nullptr;
     uint8_t* d_ffn_act_sc = nullptr;
+    float* d_w4a4_row_inv_alpha_a = nullptr;
+    float* d_w4a4_row_inv_alpha_b = nullptr;
     MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;

@@ -582,8 +582,38 @@ inline bool muse_glimmer_parse_ffn_w4a4_tc(const char* env_val) {
     return muse_glimmer_parse_ffn_w4a4_tc_mode(env_val) > 0;
 }
 
+inline int muse_glimmer_parse_w4a4_act_scale_mode(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 2;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 2;
+    auto eq_ci = [](const char* s, const char* lit) -> bool {
+        while (*lit) {
+            unsigned char a = static_cast<unsigned char>(*s);
+            unsigned char b = static_cast<unsigned char>(*lit);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            ++s;
+            ++lit;
+        }
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        return *s == '\0';
+    };
+    if (eq_ci(p, "0") || eq_ci(p, "false") || eq_ci(p, "off") || eq_ci(p, "no")) return 0;
+    if (eq_ci(p, "1") || eq_ci(p, "true") || eq_ci(p, "on") || eq_ci(p, "yes") || eq_ci(p, "static")) return 1;
+    if (eq_ci(p, "2") || eq_ci(p, "dyn") || eq_ci(p, "dynamic")) return 2;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 2;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0') return 2;
+    if (v <= 0) return 0;
+    if (v == 1) return 1;
+    return 2;
+}
+
 inline bool muse_glimmer_parse_w4a4_act_scale(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, true);
+    return muse_glimmer_parse_w4a4_act_scale_mode(env_val) > 0;
 }
 
 inline constexpr float muse_glimmer_w4a4_act_pre_scale(

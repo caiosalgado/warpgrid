@@ -69,7 +69,8 @@ void launch_mg_post_norm_res_pre_norm(
     bool swiz_fast = false,
     uint8_t* next_norm_row_fp4 = nullptr,
     uint8_t* next_norm_row_sc = nullptr,
-    float fp4_act_pre_scale = 1.0f);
+    float fp4_act_pre_scale = 1.0f,
+    float* next_norm_inv_alpha = nullptr);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -89,7 +90,9 @@ void launch_mg_post_norm_res_pre_norm_splitk(
     __half* next_norm_half_scaled = nullptr,
     uint8_t* next_norm_fp4 = nullptr,
     uint8_t* next_norm_sc = nullptr,
-    float fp4_act_pre_scale = 1.0f);
+    float fp4_act_pre_scale = 1.0f,
+    const float* sk_row_scale = nullptr,
+    float* next_norm_inv_alpha = nullptr);
 
 void launch_mg_init_v3_carveout();
 
@@ -172,7 +175,8 @@ void launch_mg_quant_bf16_to_nvfp4_rowwise(
     int M,
     int K,
     cudaStream_t stream,
-    float act_pre_scale = 1.0f);
+    float act_pre_scale = 1.0f,
+    float* out_row_inv_alpha = nullptr);
 
 void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
     const __nv_bfloat16* x_bf16,
@@ -190,7 +194,8 @@ void launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
     float* gate_up_splitk_buf = nullptr,
     size_t gate_up_splitk_floats = 0,
     float x_act_pre_scale = 1.0f,
-    float out_act_pre_scale = 1.0f);
+    float out_act_pre_scale = 1.0f,
+    float* x_row_scale = nullptr);
 
 void launch_mg_nvfp4_w4a4_tc_gemm(
     const uint8_t* x_fp4,
@@ -205,7 +210,8 @@ void launch_mg_nvfp4_w4a4_tc_gemm(
     int N,
     int K,
     cudaStream_t stream,
-    int* unreduced_sk_out = nullptr);
+    int* unreduced_sk_out = nullptr,
+    const float* row_scale = nullptr);
 
 void launch_mg_nvfp4_qkvg_w4a4_tc(
     const uint8_t* x_fp4,
@@ -218,7 +224,8 @@ void launch_mg_nvfp4_qkvg_w4a4_tc(
     size_t splitk_buf_floats,
     int M,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* row_scale = nullptr);
 
 void launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
     const uint8_t* x_fp4,
@@ -232,7 +239,8 @@ void launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
     int M,
     int V,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* row_scale = nullptr);
 
 void launch_mg_swiglu(
     const __nv_bfloat16* gate,

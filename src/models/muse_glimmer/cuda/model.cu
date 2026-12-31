@@ -630,7 +630,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     use_gate_up_sk2 = muse_glimmer_parse_gate_up_sk2(std::getenv("WARPGRID_MG_GATE_UP_SK2"));
     ffn_w4a4_tc_mode = has_sm120_tc ? muse_glimmer_parse_ffn_w4a4_tc_mode(std::getenv("WARPGRID_MG_FFN_W4A4_TC")) : 0;
     use_ffn_w4a4_tc = (ffn_w4a4_tc_mode > 0);
-    use_w4a4_act_scale = muse_glimmer_parse_w4a4_act_scale(std::getenv("WARPGRID_MG_W4A4_ACT_SCALE"));
+    w4a4_act_scale_mode = muse_glimmer_parse_w4a4_act_scale_mode(std::getenv("WARPGRID_MG_W4A4_ACT_SCALE"));
     batch_decode_fast_mode = muse_glimmer_parse_batch_decode_fast(std::getenv("WARPGRID_MG_BATCH_DECODE_FAST"));
     batch_attn_fast_mode = muse_glimmer_parse_batch_attn_fast_mode(std::getenv("WARPGRID_MG_BATCH_ATTN_FAST"));
     verify_fast_epilogue_mode = muse_glimmer_parse_verify_fast_epilogue_mode(
@@ -1051,6 +1051,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         d_ffn_x_sc = reinterpret_cast<uint8_t*>(gpu_alloc(16u * (size_t)(D >> 4)));
         d_ffn_act_fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(16u * (size_t)(I >> 1)));
         d_ffn_act_sc = reinterpret_cast<uint8_t*>(gpu_alloc(16u * (size_t)(I >> 4)));
+        d_w4a4_row_inv_alpha_a = reinterpret_cast<float*>(gpu_alloc(16u * sizeof(float)));
+        d_w4a4_row_inv_alpha_b = reinterpret_cast<float*>(gpu_alloc(16u * sizeof(float)));
     }
     if ((use_gate_up_sk2 && (use_coal256_v2 || use_coal256_v3 || use_ffn_w4a4_tc)) || batch_decode_fast_mode > 0) {
         gate_up_splitk_floats_ = 4u * 16u * (size_t)I;
@@ -1343,7 +1345,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 "swiz_fast=%d, mlp_slice=%d, fused_qkvg=%d, last_layer_m1=%d, attn_fused_quant=%d, fa2_v2=%d, "
                 "lt_autotune=%d, qkvg_zero_copy_g=%d, fused_gate_up=%d, qkvg_inplace_q=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_coal256_v3 ? 1 : 0,
-                use_gate_up_sk2 ? 1 : 0, ffn_w4a4_tc_mode, use_w4a4_act_scale ? 1 : 0, w4a4_input_scale_count_,
+                use_gate_up_sk2 ? 1 : 0, ffn_w4a4_tc_mode, w4a4_act_scale_mode, w4a4_input_scale_count_,
                 batch_decode_fast_mode, batch_attn_fast_mode,
                 radix_splitv ? 1 : 0, use_prefill_ragged ? 1 : 0,
                 verify_fast_epilogue_mode, use_vcap_dense_prior ? 1 : 0,
@@ -3364,12 +3366,13 @@ void MuseGlimmerModel::forward_tokens_gpu(
 
         timed(prof.mlp_gu_ms, [&]() {
             if (use_ffn_w4a4_layer) {
-                const float gu_alpha = muse_glimmer_w4a4_act_pre_scale(
-                    use_w4a4_act_scale,
+                const bool gu_use_dyn = (w4a4_act_scale_mode == 2) && (d_w4a4_row_inv_alpha_b != nullptr);
+                const float gu_alpha = gu_use_dyn ? 1.0f : muse_glimmer_w4a4_act_pre_scale(
+                    w4a4_act_scale_mode == 1,
                     std::max(lw.mlp_gate_proj.input_scale, lw.mlp_up_proj.input_scale),
                     16.0f);
                 const float dn_alpha = muse_glimmer_w4a4_act_pre_scale(
-                    use_w4a4_act_scale, lw.mlp_down_proj.input_scale, 16.0f);
+                    w4a4_act_scale_mode == 1, lw.mlp_down_proj.input_scale, 16.0f);
                 launch_mg_nvfp4_gate_up_swiglu_w4a4_tc(
                     d_norm, d_ffn_x_fp4, d_ffn_x_sc,
                     lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale / gu_alpha,
@@ -3378,7 +3381,8 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     T, I, D, stream,
                     use_gate_up_sk2 ? d_gate_up_splitk : nullptr,
                     use_gate_up_sk2 ? gate_up_splitk_floats_ : 0u,
-                    gu_alpha, dn_alpha);
+                    gu_alpha, dn_alpha,
+                    gu_use_dyn ? d_w4a4_row_inv_alpha_b : nullptr);
             } else if (T <= 16 && !use_mlp_nvfp4) {
                 const bool use_gu_sk2 = use_v2_T && use_gate_up_sk2 && d_gate_up_splitk != nullptr;
                 const bool skip_mlp_bf16 = use_v3_T && ((I & 255) == 0);
@@ -3452,7 +3456,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
         timed(prof.mlp_dn_ms, [&]() {
             if (use_ffn_w4a4_layer) {
                 const float dn_alpha = muse_glimmer_w4a4_act_pre_scale(
-                    use_w4a4_act_scale, lw.mlp_down_proj.input_scale, 16.0f);
+                    w4a4_act_scale_mode == 1, lw.mlp_down_proj.input_scale, 16.0f);
                 launch_mg_nvfp4_w4a4_tc_gemm(
                     d_ffn_act_fp4, d_ffn_act_sc,
                     lw.mlp_down_proj.fp4, lw.mlp_down_proj.sc, lw.mlp_down_proj.global_scale / dn_alpha,
@@ -4973,23 +4977,31 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         muse_glimmer_lm_head_w4a4_tc_eligible(ffn_w4a4_tc_mode, has_sm120_tc, B, cfg.vocab_size, D) &&
         !use_lt_lm_head && d_ffn_x_fp4 != nullptr && d_ffn_x_sc != nullptr;
 
+    const bool use_dyn_row_scale =
+        (w4a4_act_scale_mode == 2) && (d_w4a4_row_inv_alpha_a != nullptr) && (d_w4a4_row_inv_alpha_b != nullptr);
+    const bool use_static_act_scale = (w4a4_act_scale_mode == 1);
     auto qkvg_act_alpha = [&](const MuseGlimmerLayerWeightsCuda& layer_w) -> float {
+        if (use_dyn_row_scale) return 1.0f;
         const float is_max = std::max(
             std::max(layer_w.q_proj.input_scale, layer_w.k_proj.input_scale),
             std::max(layer_w.v_proj.input_scale, layer_w.gate_proj.input_scale));
-        return muse_glimmer_w4a4_act_pre_scale(use_w4a4_act_scale, is_max, 16.0f);
+        return muse_glimmer_w4a4_act_pre_scale(use_static_act_scale, is_max, 16.0f);
     };
     auto o_act_alpha = [&](const MuseGlimmerLayerWeightsCuda& layer_w) -> float {
-        return muse_glimmer_w4a4_act_pre_scale(use_w4a4_act_scale, layer_w.o_proj.input_scale, 64.0f);
+        if (use_dyn_row_scale) return 1.0f;
+        return muse_glimmer_w4a4_act_pre_scale(use_static_act_scale, layer_w.o_proj.input_scale, 64.0f);
     };
     auto gu_act_alpha = [&](const MuseGlimmerLayerWeightsCuda& layer_w) -> float {
+        if (use_dyn_row_scale) return 1.0f;
         const float is_max = std::max(layer_w.mlp_gate_proj.input_scale, layer_w.mlp_up_proj.input_scale);
-        return muse_glimmer_w4a4_act_pre_scale(use_w4a4_act_scale, is_max, 16.0f);
+        return muse_glimmer_w4a4_act_pre_scale(use_static_act_scale, is_max, 16.0f);
     };
     auto dn_act_alpha = [&](const MuseGlimmerLayerWeightsCuda& layer_w) -> float {
-        return muse_glimmer_w4a4_act_pre_scale(use_w4a4_act_scale, layer_w.mlp_down_proj.input_scale, 16.0f);
+        return muse_glimmer_w4a4_act_pre_scale(use_static_act_scale, layer_w.mlp_down_proj.input_scale, 16.0f);
     };
-    const float lm_alpha = muse_glimmer_w4a4_act_pre_scale(use_w4a4_act_scale, lm_head.input_scale, 16.0f);
+    const float lm_alpha = use_dyn_row_scale
+        ? 1.0f
+        : muse_glimmer_w4a4_act_pre_scale(use_static_act_scale, lm_head.input_scale, 16.0f);
 
     bool prev_layer_wrote_qkvg_fp4 = false;
     for (int l = eff_begin; l <= eff_end; ++l) {
@@ -5007,7 +5019,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         } else if (qkvg_w4a4_B) {
             const float qkvg_alpha = qkvg_act_alpha(lw);
             if (!prev_layer_wrote_qkvg_fp4) {
-                launch_mg_quant_bf16_to_nvfp4_rowwise(d_norm, d_ffn_x_fp4, d_ffn_x_sc, B, D, stream, qkvg_alpha);
+                launch_mg_quant_bf16_to_nvfp4_rowwise(
+                    d_norm, d_ffn_x_fp4, d_ffn_x_sc, B, D, stream, qkvg_alpha,
+                    use_dyn_row_scale ? d_w4a4_row_inv_alpha_a : nullptr);
             }
             launch_mg_nvfp4_qkvg_w4a4_tc(
                 d_ffn_x_fp4, d_ffn_x_sc,
@@ -5015,7 +5029,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale / qkvg_alpha, KVdim, d_k,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale / qkvg_alpha, KVdim, d_v,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale / qkvg_alpha, Qdim, d_gate,
-                d_tc_splitk_scratch, tc_splitk_scratch_floats_, B, D, stream);
+                d_tc_splitk_scratch, tc_splitk_scratch_floats_, B, D, stream,
+                use_dyn_row_scale ? d_w4a4_row_inv_alpha_a : nullptr);
         } else {
             launch_mg_nvfp4_gemv_qkvg(
                 d_norm,
@@ -5034,6 +5049,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         prev_layer_wrote_qkvg_fp4 = false;
 
         const bool layer_o_w4a4 = !(use_lt_o && lw.o_proj.sc_swiz) && o_w4a4_B;
+        const bool o_use_dyn = layer_o_w4a4 && use_dyn_row_scale;
+        const bool fuse_attn_fp4 = layer_o_w4a4 && !o_use_dyn;
         const float o_alpha = layer_o_w4a4 ? o_act_alpha(lw) : 1.0f;
         const bool fuse_attn_half_scaled =
             (batch_decode_fast_mode >= 2) && use_v2_B && ((Qdim & 255) == 0) &&
@@ -5074,9 +5091,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                     B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk,
                     batch_attn_fast_mode, sm_count_,
                     fuse_attn_half_scaled ? d_a_half_scaled : nullptr,
-                    layer_o_w4a4 ? d_ffn_x_fp4 : nullptr,
-                    layer_o_w4a4 ? d_ffn_x_sc : nullptr,
-                    layer_o_w4a4 ? &attn_wrote_fp4 : nullptr,
+                    fuse_attn_fp4 ? d_ffn_x_fp4 : nullptr,
+                    fuse_attn_fp4 ? d_ffn_x_sc : nullptr,
+                    fuse_attn_fp4 ? &attn_wrote_fp4 : nullptr,
                     o_alpha);
                 attn_wrote_half_scaled = fuse_attn_half_scaled;
             }
@@ -5094,12 +5111,15 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         } else if (layer_o_w4a4) {
             const bool fuse_o_splitk = use_v3_B && (tp_size == 1) && ((D & 7) == 0);
             if (!attn_wrote_fp4) {
-                launch_mg_quant_bf16_to_nvfp4_rowwise(d_attn_out, d_ffn_x_fp4, d_ffn_x_sc, B, Qdim, stream, o_alpha);
+                launch_mg_quant_bf16_to_nvfp4_rowwise(
+                    d_attn_out, d_ffn_x_fp4, d_ffn_x_sc, B, Qdim, stream, o_alpha,
+                    o_use_dyn ? d_w4a4_row_inv_alpha_a : nullptr);
             }
             launch_mg_nvfp4_w4a4_tc_gemm(
                 d_ffn_x_fp4, d_ffn_x_sc, lw.o_proj.fp4, lw.o_proj.sc, lw.o_proj.global_scale / o_alpha,
                 d_sub_out, d_tc_splitk_scratch, tc_splitk_scratch_floats_, B, D, Qdim, stream,
-                fuse_o_splitk ? &o_unreduced_sk : nullptr);
+                fuse_o_splitk ? &o_unreduced_sk : nullptr,
+                o_use_dyn ? d_w4a4_row_inv_alpha_a : nullptr);
         } else {
             const bool fuse_o_splitk = use_v3_B && (tp_size == 1) && ((D & 7) == 0);
             linear_proj(B, d_attn_out, lw.o_proj, d_sub_out,
@@ -5113,6 +5133,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             allreduce_sub_out_bf16(d_sub_out, (size_t)B * (size_t)D);
         }
         const bool fuse_pre_mlp_fp4 = layer_ffn_w4a4 && ((D & 15) == 0);
+        const bool gu_use_dyn = layer_ffn_w4a4 && use_dyn_row_scale;
         const bool skip_norm_pre_mlp = (use_v3_B && !layer_lt_gu && !layer_ffn_w4a4) || fuse_pre_mlp_fp4;
         const float o_sk_scale = layer_o_w4a4 ? (lw.o_proj.global_scale / o_alpha) : (lw.o_proj.global_scale * 16.0f);
         if (o_unreduced_sk > 1) {
@@ -5124,7 +5145,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 nullptr, (use_v2_B && !layer_ffn_w4a4) ? d_a_half_scaled : nullptr,
                 fuse_pre_mlp_fp4 ? d_ffn_x_fp4 : nullptr,
                 fuse_pre_mlp_fp4 ? d_ffn_x_sc : nullptr,
-                gu_alpha);
+                gu_alpha,
+                o_use_dyn ? d_w4a4_row_inv_alpha_a : nullptr,
+                (fuse_pre_mlp_fp4 && gu_use_dyn) ? d_w4a4_row_inv_alpha_b : nullptr);
         } else {
             launch_mg_post_norm_res_pre_norm(
                 d_sub_out, lw.post_attention_layernorm, d_hidden,
@@ -5134,7 +5157,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 false, nullptr, nullptr, 0, 0, nullptr, false, false,
                 fuse_pre_mlp_fp4 ? d_ffn_x_fp4 : nullptr,
                 fuse_pre_mlp_fp4 ? d_ffn_x_sc : nullptr,
-                gu_alpha);
+                gu_alpha,
+                (fuse_pre_mlp_fp4 && gu_use_dyn) ? d_w4a4_row_inv_alpha_b : nullptr);
         }
 
         int dn_unreduced_sk = 0;
@@ -5151,7 +5175,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 B, I, D, stream,
                 use_gu_sk2 ? d_gate_up_splitk : nullptr,
                 use_gu_sk2 ? gate_up_splitk_floats_ : 0u,
-                gu_alpha, dn_alpha);
+                gu_alpha, dn_alpha,
+                gu_use_dyn ? d_w4a4_row_inv_alpha_b : nullptr);
             launch_mg_nvfp4_w4a4_tc_gemm(
                 d_ffn_act_fp4, d_ffn_act_sc,
                 lw.mlp_down_proj.fp4, lw.mlp_down_proj.sc, lw.mlp_down_proj.global_scale / dn_alpha,
@@ -5232,7 +5257,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                     nullptr, (use_v2_B && !qkvg_w4a4_B) ? d_a_half_scaled : nullptr,
                     fuse_next_qkvg_fp4 ? d_ffn_x_fp4 : nullptr,
                     fuse_next_qkvg_fp4 ? d_ffn_x_sc : nullptr,
-                    next_qkvg_alpha);
+                    next_qkvg_alpha,
+                    nullptr,
+                    (fuse_next_qkvg_fp4 && use_dyn_row_scale) ? d_w4a4_row_inv_alpha_a : nullptr);
             } else {
                 launch_mg_post_norm_res_pre_norm(
                     d_sub_out, lw.post_feedforward_layernorm, d_hidden,
@@ -5242,7 +5269,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                     false, nullptr, nullptr, 0, 0, nullptr, false, false,
                     fuse_next_qkvg_fp4 ? d_ffn_x_fp4 : nullptr,
                     fuse_next_qkvg_fp4 ? d_ffn_x_sc : nullptr,
-                    next_qkvg_alpha);
+                    next_qkvg_alpha,
+                    (fuse_next_qkvg_fp4 && use_dyn_row_scale) ? d_w4a4_row_inv_alpha_a : nullptr);
             }
             prev_layer_wrote_qkvg_fp4 = fuse_next_qkvg_fp4;
         } else if (!run_lm_head) {
@@ -5260,7 +5288,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                     nullptr, (use_v2_B && !lm_head_w4a4_B) ? d_a_half_scaled : nullptr,
                     fuse_lm_fp4 ? d_ffn_x_fp4 : nullptr,
                     fuse_lm_fp4 ? d_ffn_x_sc : nullptr,
-                    lm_alpha);
+                    lm_alpha,
+                    nullptr,
+                    (fuse_lm_fp4 && use_dyn_row_scale) ? d_w4a4_row_inv_alpha_a : nullptr);
             } else {
                 launch_mg_post_norm_res_pre_norm(
                     d_sub_out, lw.post_feedforward_layernorm, d_hidden,
@@ -5270,7 +5300,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                     false, nullptr, nullptr, 0, 0, nullptr, false, false,
                     fuse_lm_fp4 ? d_ffn_x_fp4 : nullptr,
                     fuse_lm_fp4 ? d_ffn_x_sc : nullptr,
-                    lm_alpha);
+                    lm_alpha,
+                    (fuse_lm_fp4 && use_dyn_row_scale) ? d_w4a4_row_inv_alpha_a : nullptr);
             }
         }
         if (df2.loaded && d_aux_taps) {
@@ -5314,13 +5345,16 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 cfg.output_multiplier, logit_softcap_, stream);
         } else if (lm_head_w4a4_B) {
             if (!(eff_begin <= eff_end && ((D & 15) == 0))) {
-                launch_mg_quant_bf16_to_nvfp4_rowwise(d_norm, d_ffn_x_fp4, d_ffn_x_sc, B, D, stream, lm_alpha);
+                launch_mg_quant_bf16_to_nvfp4_rowwise(
+                    d_norm, d_ffn_x_fp4, d_ffn_x_sc, B, D, stream, lm_alpha,
+                    use_dyn_row_scale ? d_w4a4_row_inv_alpha_a : nullptr);
             }
             launch_mg_nvfp4_lm_head_softcap_w4a4_tc(
                 d_ffn_x_fp4, d_ffn_x_sc,
                 lm_head.fp4, lm_head.sc, lm_head.global_scale / lm_alpha,
                 cfg.output_multiplier, logit_softcap_,
-                d_logits_f32, B, cfg.vocab_size, D, stream);
+                d_logits_f32, B, cfg.vocab_size, D, stream,
+                use_dyn_row_scale ? d_w4a4_row_inv_alpha_a : nullptr);
         } else {
             launch_mg_nvfp4_lm_head_softcap(
                 d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
