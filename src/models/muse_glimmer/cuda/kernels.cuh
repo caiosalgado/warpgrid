@@ -33,7 +33,8 @@ void launch_mg_rmsnorm(
     uint8_t* out_sc_swiz = nullptr,
     int M_pad = 0,
     int M_s_pad = 0,
-    const int32_t* d_real_rows = nullptr);
+    const int32_t* d_real_rows = nullptr,
+    bool swiz_fast = false);
 
 void launch_mg_centered_rmsnorm_residual_add(
     const __nv_bfloat16* sub_out,
@@ -64,7 +65,8 @@ void launch_mg_post_norm_res_pre_norm(
     int M_pad = 0,
     int M_s_pad = 0,
     const int32_t* d_real_rows = nullptr,
-    bool last_row_only = false);
+    bool last_row_only = false,
+    bool swiz_fast = false);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -494,7 +496,8 @@ void launch_mg_quant_bf16_to_nvfp4_swiz(
     int M_s_pad,
     int K,
     cudaStream_t stream,
-    const int32_t* d_real_M = nullptr);
+    const int32_t* d_real_M = nullptr,
+    bool swiz_fast = false);
 
 void launch_mg_swiglu_quant_nvfp4_swiz(
     const __nv_bfloat16* gate,
@@ -506,7 +509,46 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
     int M_s_pad,
     int I,
     cudaStream_t stream,
+    const int32_t* d_real_M = nullptr,
+    bool swiz_fast = false);
+
+void launch_mg_swiglu_quant_nvfp4_swiz_slice(
+    const __nv_bfloat16* gate_slice,
+    const __nv_bfloat16* up_slice,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int I_slice,
+    int I_total,
+    int col_offset,
+    cudaStream_t stream,
     const int32_t* d_real_M = nullptr);
+
+void launch_mg_qk_norm_rope_kv_write_qkvg(
+    const __nv_bfloat16* qkvg_in,
+    float scale_q,
+    float scale_k,
+    float scale_v,
+    float scale_g,
+    __nv_bfloat16* q_out,
+    __nv_bfloat16* gate_out,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float rope_theta,
+    float eps,
+    float qk_scale_factor,
+    cudaStream_t stream,
+    const float* d_inv_freq = nullptr,
+    const int32_t* d_real_T = nullptr);
 
 void launch_mg_rdma_pack_bf16_signal(
     const __nv_bfloat16* src,

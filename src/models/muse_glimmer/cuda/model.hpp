@@ -41,6 +41,7 @@ struct MuseGlimmerNvfp4Weight {
     float global_scale = 1.0f;
     __nv_bfloat16* resident = nullptr;  // unscaled, owned by the model unless resident_borrowed
     bool resident_borrowed = false;
+    bool nvfp4_borrowed = false;        // when true, fp4/sc/sc_swiz alias an owning fused buffer
 };
 
 struct MuseGlimmerLayerWeightsCuda {
@@ -57,6 +58,7 @@ struct MuseGlimmerLayerWeightsCuda {
     MuseGlimmerNvfp4Weight k_proj;
     MuseGlimmerNvfp4Weight v_proj;
     MuseGlimmerNvfp4Weight gate_proj;
+    MuseGlimmerNvfp4Weight qkvg_proj;   // owning fused [Nq+Nk+Nv+Ng, D] NVFP4 weight when fused_qkvg is enabled
     MuseGlimmerNvfp4Weight o_proj;
     __nv_bfloat16* qkvg_resident = nullptr;  // contiguous [Nq+Nk+Nv+Ng, D] unscaled BF16 for nvfp4_ffn
 
@@ -209,7 +211,8 @@ public:
     MuseGlimmerT1ExactConfig t1_exact{};
     bool prefill_cpu_topk64_ = false;
     int prefill_fast_mode = 0;
-    bool b_scale_ptr_set_ = false;
+    MuseGlimmerLongPrefillOpts long_prefill_opts_{};
+    const uint8_t* last_b_scale_ptr_ = nullptr;
     int sm_count_ = 188;
 
     int inplace_max_trunc_ = 0;
@@ -666,6 +669,10 @@ private:
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
         const std::string& prefix, int full_N, int full_K,
         int row_start, int local_N, int col_start, int local_K, bool need_swiz = false, bool pad_n_128 = false);
+    void load_nvfp4_qkvg_fused_sharded(
+        const std::string& lp, int full_Qdim, int full_KVdim, int D,
+        int q_row_start, int Qdim, int kv_row_start, int KVdim,
+        MuseGlimmerLayerWeightsCuda& lw);
     void reset_cache_local(int slot_id);
     int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     int32_t forward_and_sample_impl(const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id);
@@ -679,7 +686,8 @@ private:
     void forward_batch_decode_logits_impl(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits_flat);
-    const Fp4LtPlan& ensure_fp4_lt_plan(int M_pad, int N, int K, const uint8_t* a_scale_ptr);
+    const Fp4LtPlan& ensure_fp4_lt_plan(
+        int M_pad, int N, int K, const uint8_t* a_scale_ptr, const uint8_t* b_scale_ptr = nullptr);
     void prewarm_decode_lt_plans(int B);
     void prewarm_prefill_lt_plans(int T_bucket);
     void prewarm_verify_lm_head_lt_plan(int L);
@@ -690,7 +698,8 @@ private:
                      const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false, int max_split_k = 4,
                      bool force_coal256_v3 = false, int* out_unreduced_sk = nullptr);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
-                              bool reuse_quant_x = false, const int32_t* d_real_M = nullptr);
+                              bool reuse_quant_x = false, const int32_t* d_real_M = nullptr,
+                              const uint8_t* b_fp4_override = nullptr, const uint8_t* b_sc_swiz_override = nullptr);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);
     void collect_local_pp_taps(const std::vector<uint16_t>& local_taps, int num_rows, PpTapBundle& out);

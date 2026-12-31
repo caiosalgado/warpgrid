@@ -926,8 +926,248 @@ inline int muse_glimmer_parse_prefill_fast_mode(const char* env_val) {
     if (endp == p) return 0;
     while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
     if (*endp != '\0' || v <= 0) return 0;
-    if (v >= 3) return 3;
+    if (v >= 4) return 4;
+    if (v == 3) return 3;
     return (v == 2) ? 2 : 1;
+}
+
+#define MUSE_GLIMMER_E4M3_INV_LUT_VALUES \
+    0.0f, 512.0f, 256.0f, 170.666672f, 128.0f, 102.400002f, 85.3333359f, 73.1428604f, \
+    64.0f, 56.8888893f, 51.2000008f, 46.5454559f, 42.6666679f, 39.3846169f, 36.5714302f, 34.1333351f, \
+    32.0f, 28.4444447f, 25.6000004f, 23.272728f, 21.333334f, 19.6923084f, 18.2857151f, 17.0666676f, \
+    16.0f, 14.2222223f, 12.8000002f, 11.636364f, 10.666667f, 9.84615421f, 9.14285755f, 8.53333378f, \
+    8.0f, 7.11111116f, 6.4000001f, 5.81818199f, 5.33333349f, 4.92307711f, 4.57142878f, 4.26666689f, \
+    4.0f, 3.55555558f, 3.20000005f, 2.909091f, 2.66666675f, 2.46153855f, 2.28571439f, 2.13333344f, \
+    2.0f, 1.77777779f, 1.60000002f, 1.4545455f, 1.33333337f, 1.23076928f, 1.14285719f, 1.06666672f, \
+    1.0f, 0.888888896f, 0.800000012f, 0.727272749f, 0.666666687f, 0.615384638f, 0.571428597f, 0.533333361f, \
+    0.5f, 0.444444448f, 0.400000006f, 0.363636374f, 0.333333343f, 0.307692319f, 0.285714298f, 0.266666681f, \
+    0.25f, 0.222222224f, 0.200000003f, 0.181818187f, 0.166666672f, 0.15384616f, 0.142857149f, 0.13333334f, \
+    0.125f, 0.111111112f, 0.100000001f, 0.0909090936f, 0.0833333358f, 0.0769230798f, 0.0714285746f, 0.0666666701f, \
+    0.0625f, 0.055555556f, 0.0500000007f, 0.0454545468f, 0.0416666679f, 0.0384615399f, 0.0357142873f, 0.0333333351f, \
+    0.03125f, 0.027777778f, 0.0250000004f, 0.0227272734f, 0.020833334f, 0.0192307699f, 0.0178571437f, 0.0166666675f, \
+    0.015625f, 0.013888889f, 0.0125000002f, 0.0113636367f, 0.010416667f, 0.00961538497f, 0.00892857183f, 0.00833333377f, \
+    0.0078125f, 0.0069444445f, 0.00625000009f, 0.00568181835f, 0.00520833349f, 0.00480769249f, 0.00446428591f, 0.00416666688f, \
+    0.00390625f, 0.00347222225f, 0.00312500005f, 0.00284090918f, 0.00260416674f, 0.00240384624f, 0.00223214296f, 0.0f, \
+    0.0f, -512.0f, -256.0f, -170.666672f, -128.0f, -102.400002f, -85.3333359f, -73.1428604f, \
+    -64.0f, -56.8888893f, -51.2000008f, -46.5454559f, -42.6666679f, -39.3846169f, -36.5714302f, -34.1333351f, \
+    -32.0f, -28.4444447f, -25.6000004f, -23.272728f, -21.333334f, -19.6923084f, -18.2857151f, -17.0666676f, \
+    -16.0f, -14.2222223f, -12.8000002f, -11.636364f, -10.666667f, -9.84615421f, -9.14285755f, -8.53333378f, \
+    -8.0f, -7.11111116f, -6.4000001f, -5.81818199f, -5.33333349f, -4.92307711f, -4.57142878f, -4.26666689f, \
+    -4.0f, -3.55555558f, -3.20000005f, -2.909091f, -2.66666675f, -2.46153855f, -2.28571439f, -2.13333344f, \
+    -2.0f, -1.77777779f, -1.60000002f, -1.4545455f, -1.33333337f, -1.23076928f, -1.14285719f, -1.06666672f, \
+    -1.0f, -0.888888896f, -0.800000012f, -0.727272749f, -0.666666687f, -0.615384638f, -0.571428597f, -0.533333361f, \
+    -0.5f, -0.444444448f, -0.400000006f, -0.363636374f, -0.333333343f, -0.307692319f, -0.285714298f, -0.266666681f, \
+    -0.25f, -0.222222224f, -0.200000003f, -0.181818187f, -0.166666672f, -0.15384616f, -0.142857149f, -0.13333334f, \
+    -0.125f, -0.111111112f, -0.100000001f, -0.0909090936f, -0.0833333358f, -0.0769230798f, -0.0714285746f, -0.0666666701f, \
+    -0.0625f, -0.055555556f, -0.0500000007f, -0.0454545468f, -0.0416666679f, -0.0384615399f, -0.0357142873f, -0.0333333351f, \
+    -0.03125f, -0.027777778f, -0.0250000004f, -0.0227272734f, -0.020833334f, -0.0192307699f, -0.0178571437f, -0.0166666675f, \
+    -0.015625f, -0.013888889f, -0.0125000002f, -0.0113636367f, -0.010416667f, -0.00961538497f, -0.00892857183f, -0.00833333377f, \
+    -0.0078125f, -0.0069444445f, -0.00625000009f, -0.00568181835f, -0.00520833349f, -0.00480769249f, -0.00446428591f, -0.00416666688f, \
+    -0.00390625f, -0.00347222225f, -0.00312500005f, -0.00284090918f, -0.00260416674f, -0.00240384624f, -0.00223214296f, 0.0f
+
+inline constexpr float kMuseGlimmerE4m3InvLut[256] = {
+    MUSE_GLIMMER_E4M3_INV_LUT_VALUES
+};
+
+struct MuseGlimmerLongPrefillOpts {
+    bool swiz_fast = false;     // L1: WARPGRID_MG_PREFILL_SWIZ_FAST (0/1; auto-ON if PF>=4 unless explicit 0)
+    int mlp_slice = 0;          // L2: WARPGRID_MG_PREFILL_MLP_SLICE (0=OFF, 1=auto, >1=slices; auto-1 if PF>=4 unless explicit 0)
+    bool fused_qkvg = false;    // L3: WARPGRID_MG_PREFILL_FUSED_QKVG (0/1; auto-ON if PF>=4 unless explicit 0)
+    bool last_layer_m1 = false; // L5: WARPGRID_MG_PREFILL_LAST_LAYER_M1 (0/1; auto-ON if PF>=4 unless explicit 0)
+
+    constexpr bool any_enabled() const {
+        return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1;
+    }
+};
+
+inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resolve(
+    int prefill_fast_mode,
+    int swiz_fast_raw,
+    int mlp_slice_raw,
+    int fused_qkvg_raw,
+    int last_layer_m1_raw) {
+    MuseGlimmerLongPrefillOpts o{};
+    const bool pf4 = (prefill_fast_mode >= 4);
+    o.swiz_fast = (swiz_fast_raw >= 0) ? (swiz_fast_raw > 0) : pf4;
+    o.mlp_slice = (mlp_slice_raw >= 0) ? mlp_slice_raw : (pf4 ? 1 : 0);
+    o.fused_qkvg = (fused_qkvg_raw >= 0) ? (fused_qkvg_raw > 0) : pf4;
+    o.last_layer_m1 = (last_layer_m1_raw >= 0) ? (last_layer_m1_raw > 0) : pf4;
+    return o;
+}
+
+inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
+    int prefill_fast_mode,
+    const char* swiz_fast_env,
+    const char* mlp_slice_env,
+    const char* fused_qkvg_env,
+    const char* last_layer_m1_env) {
+    return muse_glimmer_long_prefill_opts_resolve(
+        prefill_fast_mode,
+        muse_glimmer_parse_opt_int_str(swiz_fast_env),
+        muse_glimmer_parse_opt_int_str(mlp_slice_env),
+        muse_glimmer_parse_opt_int_str(fused_qkvg_env),
+        muse_glimmer_parse_opt_int_str(last_layer_m1_env));
+}
+
+inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int prefill_fast_mode) {
+    return muse_glimmer_long_prefill_opts_from_strings(
+        prefill_fast_mode,
+        std::getenv("WARPGRID_MG_PREFILL_SWIZ_FAST"),
+        std::getenv("WARPGRID_MG_PREFILL_MLP_SLICE"),
+        std::getenv("WARPGRID_MG_PREFILL_FUSED_QKVG"),
+        std::getenv("WARPGRID_MG_PREFILL_LAST_LAYER_M1"));
+}
+
+inline constexpr size_t muse_glimmer_nvfp4_swizzle_idx_host(int row, int col, int K_s_pad) {
+    const int tm = row >> 7;
+    const int tk = col >> 2;
+    const int m_in = row & 127;
+    const int k_in = col & 3;
+    return (static_cast<size_t>(tm) * static_cast<size_t>(K_s_pad >> 2) + static_cast<size_t>(tk)) * 512u
+         + static_cast<size_t>(m_in & 31) * 16u + static_cast<size_t>(m_in >> 5) * 4u + static_cast<size_t>(k_in);
+}
+
+inline constexpr int muse_glimmer_prefill_norm_blk16_bdim(bool swiz_fast, int D) {
+    if (!swiz_fast || D <= 0 || (D & 63) != 0) return 0;
+    const int n_blk = D >> 4;
+    if (n_blk <= 0 || n_blk > 1024) return 0;
+    return (n_blk + 31) & ~31;
+}
+
+inline constexpr int muse_glimmer_prefill_mlp_num_slices(int mlp_slice_opt, int T, int I) {
+    if (mlp_slice_opt <= 0 || T < 1024 || I <= 0 || (I % 128) != 0) return 1;
+    const int want = (mlp_slice_opt > 1)
+                         ? mlp_slice_opt
+                         : ((T >= 6144) ? 12 : ((T >= 3072) ? 6 : 3));
+    if (want <= 1) return 1;
+    if ((I % want) == 0 && ((I / want) % 128) == 0) return want;
+    for (int s = want; s >= 2; --s) {
+        if ((I % s) == 0 && ((I / s) % 128) == 0) return s;
+    }
+    return 1;
+}
+
+inline constexpr bool muse_glimmer_prefill_mlp_slice_offsets(
+    int row_start, int I_slice, int I_total, int K,
+    size_t& out_w_fp4_off, size_t& out_w_sc_swiz_off) {
+    if (row_start < 0 || I_slice <= 0 || row_start + I_slice > I_total ||
+        (row_start % 128) != 0 || (I_slice % 128) != 0 || K <= 0 || (K % 64) != 0) {
+        out_w_fp4_off = 0u;
+        out_w_sc_swiz_off = 0u;
+        return false;
+    }
+    out_w_fp4_off = static_cast<size_t>(row_start) * static_cast<size_t>(K >> 1);
+    out_w_sc_swiz_off = static_cast<size_t>(row_start) * static_cast<size_t>(K >> 4);
+    return true;
+}
+
+inline constexpr bool muse_glimmer_prefill_down_in_fits_mlp_act(
+    int M_pad, int M_s_pad, int max_T, int I, size_t& out_sc_byte_off) {
+    if (M_pad <= 0 || M_s_pad <= 0 || max_T <= 0 || I <= 0 || (I % 64) != 0) {
+        out_sc_byte_off = 0u;
+        return false;
+    }
+    const size_t fp4_bytes = static_cast<size_t>(M_pad) * static_cast<size_t>(I >> 1);
+    const size_t sc_off = (fp4_bytes + 255u) & ~size_t{255u};
+    const size_t sc_bytes = static_cast<size_t>(M_s_pad) * static_cast<size_t>(I >> 4);
+    const size_t act_bytes = static_cast<size_t>(max_T) * static_cast<size_t>(I) * 2u;
+    if (sc_off + sc_bytes > act_bytes) {
+        out_sc_byte_off = 0u;
+        return false;
+    }
+    out_sc_byte_off = sc_off;
+    return true;
+}
+
+inline constexpr bool muse_glimmer_fused_qkvg_load_eligible(
+    bool fused_qkvg_opt, bool use_nvfp4_tc_prefill, bool use_nvfp4_tc_attn,
+    int Qdim, int KVdim, int D) {
+    return fused_qkvg_opt && use_nvfp4_tc_prefill && use_nvfp4_tc_attn &&
+           Qdim > 0 && KVdim > 0 && D > 0 &&
+           (Qdim % 128) == 0 && (KVdim % 128) == 0 && (D % 64) == 0;
+}
+
+struct MuseGlimmerFusedQkvgLayout {
+    int N_total = 0;
+    size_t q_fp4_off = 0u, k_fp4_off = 0u, v_fp4_off = 0u, g_fp4_off = 0u;
+    size_t q_sc_off = 0u, k_sc_off = 0u, v_sc_off = 0u, g_sc_off = 0u;
+    size_t total_fp4_bytes = 0u;
+    size_t total_sc_bytes = 0u;
+};
+
+inline constexpr MuseGlimmerFusedQkvgLayout muse_glimmer_fused_qkvg_layout(
+    int Qdim, int KVdim, int D) {
+    MuseGlimmerFusedQkvgLayout l{};
+    if (Qdim <= 0 || KVdim <= 0 || D <= 0 || (Qdim % 128) != 0 || (KVdim % 128) != 0 || (D % 64) != 0) {
+        return l;
+    }
+    const size_t w_row = static_cast<size_t>(D >> 1);
+    const size_t s_row = static_cast<size_t>(D >> 4);
+    l.N_total = Qdim + KVdim + KVdim + Qdim;
+    l.q_fp4_off = 0u;
+    l.k_fp4_off = static_cast<size_t>(Qdim) * w_row;
+    l.v_fp4_off = static_cast<size_t>(Qdim + KVdim) * w_row;
+    l.g_fp4_off = static_cast<size_t>(Qdim + 2 * KVdim) * w_row;
+    l.q_sc_off = 0u;
+    l.k_sc_off = static_cast<size_t>(Qdim) * s_row;
+    l.v_sc_off = static_cast<size_t>(Qdim + KVdim) * s_row;
+    l.g_sc_off = static_cast<size_t>(Qdim + 2 * KVdim) * s_row;
+    l.total_fp4_bytes = static_cast<size_t>(l.N_total) * w_row;
+    l.total_sc_bytes = static_cast<size_t>(l.N_total) * s_row;
+    return l;
+}
+
+inline float muse_glimmer_fused_qkvg_alpha_ref(float gsq, float gsk, float gsv, float gsg) {
+    const float aq = std::isfinite(gsq) ? std::fabs(gsq) : 0.0f;
+    const float ak = std::isfinite(gsk) ? std::fabs(gsk) : 0.0f;
+    const float av = std::isfinite(gsv) ? std::fabs(gsv) : 0.0f;
+    const float ag = std::isfinite(gsg) ? std::fabs(gsg) : 0.0f;
+    const float m = std::max(std::max(aq, ak), std::max(av, ag));
+    if (!(m > 0.0f)) return 1.0f;
+    if (aq > 0.0f && m <= aq * 64.0f) return gsq;
+    return m;
+}
+
+inline float muse_glimmer_fused_kv_alpha_ref(float gsk, float gsv) {
+    const float ak = std::isfinite(gsk) ? std::fabs(gsk) : 0.0f;
+    const float av = std::isfinite(gsv) ? std::fabs(gsv) : 0.0f;
+    const float m = std::max(ak, av);
+    if (!(m > 0.0f)) return 1.0f;
+    if (ak > 0.0f && m <= ak * 64.0f) return gsk;
+    return m;
+}
+
+inline constexpr bool muse_glimmer_prefill_last_layer_m1_eligible(
+    bool last_layer_m1_opt,
+    int layer_idx,
+    int eff_end,
+    int num_hidden_layers,
+    int T,
+    bool run_lm_head,
+    bool all_logits,
+    bool df2_loaded,
+    bool has_pp_taps,
+    bool graph_t1,
+    bool has_device_real_T,
+    bool kv_int2,
+    bool kvqsa_loaded,
+    int tp_size,
+    bool pp_enabled) {
+    return last_layer_m1_opt &&
+           num_hidden_layers > 0 &&
+           layer_idx == num_hidden_layers - 1 &&
+           layer_idx == eff_end &&
+           T > 1 &&
+           run_lm_head &&
+           !all_logits &&
+           !df2_loaded &&
+           !has_pp_taps &&
+           !graph_t1 &&
+           !has_device_real_T &&
+           !kv_int2 &&
+           !kvqsa_loaded &&
+           tp_size == 1 &&
+           !pp_enabled;
 }
 
 inline bool muse_glimmer_parse_prefill_coalesce_adaptive(const char* env_val) {
