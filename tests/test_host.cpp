@@ -49277,7 +49277,8 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(" 2 "), 2);
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("3"), 3);
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("4"), 4);
-        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 4);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("5"), 5);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 5);
 
         // Adaptive prefill coalesce parser & probe calculation
         EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(nullptr));
@@ -49559,6 +49560,283 @@ int main(int argc, char** argv) {
                 true, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 2, false));
             EXPECT_TRUE(!ink::muse_glimmer_prefill_last_layer_m1_eligible(
                 true, 51, 51, 52, 2048, true, false, false, false, false, false, false, false, 1, true));
+        }
+    });
+    run_test("muse_glimmer_long_prefill_l4_helpers", []() {
+        // 1. Default-OFF at PF=0..4, auto-ON at PF=5 unless explicitly overridden to 0, individual opt-in
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(!off0.prefill_attn_fused_quant);
+            EXPECT_EQ(off0.prefill_fa2_v2_mode, 0);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            // PF=4 MUST keep L4a and L4b strictly OFF (pure Wave 1)
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(pf4.swiz_fast && pf4.mlp_slice == 1 && pf4.fused_qkvg && pf4.last_layer_m1);
+            EXPECT_TRUE(!pf4.prefill_attn_fused_quant);
+            EXPECT_EQ(pf4.prefill_fa2_v2_mode, 0);
+
+            // PF=5 enables Wave 1 + L4a + L4b unless overridden to 0
+            const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(pf5.swiz_fast && pf5.mlp_slice == 1 && pf5.fused_qkvg && pf5.last_layer_m1);
+            EXPECT_TRUE(pf5.prefill_attn_fused_quant);
+            EXPECT_EQ(pf5.prefill_fa2_v2_mode, 1);
+            EXPECT_TRUE(pf5.any_enabled());
+
+            const auto pf5_no_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(!pf5_no_l4a.prefill_attn_fused_quant && pf5_no_l4a.prefill_fa2_v2_mode == 1);
+
+            const auto pf5_no_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_l4b.prefill_attn_fused_quant && pf5_no_l4b.prefill_fa2_v2_mode == 0);
+
+            // Individual standalone opt-in at PF=0 and PF=4
+            const auto solo_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(solo_l4a.prefill_attn_fused_quant && solo_l4a.prefill_fa2_v2_mode == 0 && solo_l4a.any_enabled());
+
+            const auto solo_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_l4b.prefill_attn_fused_quant && solo_l4b.prefill_fa2_v2_mode == 1 && solo_l4b.any_enabled());
+
+            const auto pf4_plus_l4a = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(pf4_plus_l4a.swiz_fast && pf4_plus_l4a.prefill_attn_fused_quant && pf4_plus_l4a.prefill_fa2_v2_mode == 0);
+
+            const auto pf4_plus_l4b = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, "2");
+            EXPECT_TRUE(pf4_plus_l4b.swiz_fast && !pf4_plus_l4b.prefill_attn_fused_quant && pf4_plus_l4b.prefill_fa2_v2_mode == 1);
+        }
+
+        // 2. muse_glimmer_swiz128_col_host: bijection, involution, and 0 bank conflicts across cp.async + ldmatrix
+        {
+            auto bank_group_16b = [](int r, int c) -> int {
+                const int c_phys = ink::muse_glimmer_swiz128_col_host(r, c);
+                // Row stride = 128 BF16 = 256 B (64 banks == 0 mod 32); each 16B chunk = 4 banks.
+                const int byte_off = (r * 128 + c_phys) * 2;
+                const int bank = (byte_off / 4) & 31;
+                if ((bank & 3) != 0) return -1;
+                return bank >> 2; // 0..7
+            };
+
+            // Bijection + involution across all 8 row classes x 16 16B chunks (and all 128 elements)
+            for (int r = 0; r < 64; ++r) {
+                uint32_t seen_chunks = 0u;
+                for (int ch = 0; ch < 16; ++ch) {
+                    const int c = ch * 8;
+                    const int s = ink::muse_glimmer_swiz128_col_host(r, c);
+                    EXPECT_EQ(s & 7, 0);
+                    EXPECT_TRUE(s >= 0 && s < 128);
+                    EXPECT_EQ(ink::muse_glimmer_swiz128_col_host(r, s), c);
+                    seen_chunks |= (1u << (s >> 3));
+                }
+                EXPECT_EQ(seen_chunks, 0xFFFFu);
+                // Element-wise bijection & preservation of intra-16B-chunk order
+                for (int c = 0; c < 128; ++c) {
+                    const int s = ink::muse_glimmer_swiz128_col_host(r, c);
+                    EXPECT_EQ(s & 7, c & 7);
+                    EXPECT_EQ(ink::muse_glimmer_swiz128_col_host(r, s), c);
+                }
+            }
+
+            // 0 bank conflicts on cp.async 8-lane 128B wavefronts (lo 0..56 and hi 64..120)
+            for (int r = 0; r < 64; ++r) {
+                uint32_t m_lo = 0u, m_hi = 0u;
+                for (int i = 0; i < 8; ++i) {
+                    const int bg_lo = bank_group_16b(r, i * 8);
+                    const int bg_hi = bank_group_16b(r, 64 + i * 8);
+                    EXPECT_TRUE(bg_lo >= 0 && bg_lo < 8);
+                    EXPECT_TRUE(bg_hi >= 0 && bg_hi < 8);
+                    m_lo |= (1u << bg_lo);
+                    m_hi |= (1u << bg_hi);
+                }
+                EXPECT_EQ(m_lo, 0xFFu);
+                EXPECT_EQ(m_hi, 0xFFu);
+            }
+
+            // 0 bank conflicts on ldmatrix.x4 (4 8-lane groups) for Q
+            for (int r_base : {0, 16, 32, 48}) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int ld_q_row = r_base + (lane & 15);
+                            const int ld_q_col_off = (lane & 16) ? 8 : 0;
+                            const int bg = bank_group_16b(ld_q_row, d0 + ld_q_col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x2 (2 8-lane groups) for K
+            for (int kn_base = 0; kn_base < 64; kn_base += 8) {
+                for (int d0 = 0; d0 < 128; d0 += 16) {
+                    for (int g = 0; g < 2; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int kr = kn_base + (lane & 7);
+                            const int col_off = (lane & 8) ? 8 : 0;
+                            const int bg = bank_group_16b(kr, d0 + col_off);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+
+            // 0 bank conflicts on ldmatrix.x2.trans (2 8-lane groups) for V
+            for (int vk_base = 0; vk_base < 64; vk_base += 16) {
+                for (int dt = 0; dt < 16; ++dt) {
+                    for (int g = 0; g < 2; ++g) {
+                        uint32_t mask = 0u;
+                        for (int l = 0; l < 8; ++l) {
+                            const int lane = g * 8 + l;
+                            const int vr = vk_base + (lane & 15);
+                            const int bg = bank_group_16b(vr, dt * 8);
+                            EXPECT_TRUE(bg >= 0 && bg < 8);
+                            mask |= (1u << bg);
+                        }
+                        EXPECT_EQ(mask, 0xFFu);
+                    }
+                }
+            }
+        }
+
+        // 3. muse_glimmer_attn_fused_sc_swiz_offset_host: exhaustive byte-for-byte identity with mg_nvfp4_swizzle_idx
+        {
+            const int Hq = 32;
+            const int K_s = Hq * 8; // HD=128 -> 8 scale blocks per head
+            // BQ=64: even/odd q_tiles across tm=0..2 (q_tile=0..5)
+            for (int q_tile = 0; q_tile < 6; ++q_tile) {
+                const int q_base = q_tile * 64;
+                for (int h = 0; h < Hq; ++h) {
+                    for (int tk_local = 0; tk_local < 2; ++tk_local) {
+                        for (int r_sub = 0; r_sub < 32; ++r_sub) {
+                            const size_t base_off = ink::muse_glimmer_attn_fused_sc_swiz_offset_host(
+                                q_base, h, Hq, tk_local, r_sub, 64);
+                            EXPECT_EQ(base_off & 7u, 0u); // 8-byte aligned uint2 store
+                            for (int k_in = 0; k_in < 4; ++k_in) {
+                                const int col = h * 8 + tk_local * 4 + k_in;
+                                const size_t ref_a = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub, col, K_s);
+                                const size_t ref_b = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub + 32, col, K_s);
+                                EXPECT_EQ(base_off + static_cast<size_t>(k_in), ref_a);
+                                EXPECT_EQ(base_off + 4u + static_cast<size_t>(k_in), ref_b);
+                            }
+                        }
+                    }
+                }
+            }
+            // BQ=32: quads 0..3 across tm=0..2 (q_tile=0..11)
+            for (int q_tile = 0; q_tile < 12; ++q_tile) {
+                const int q_base = q_tile * 32;
+                for (int h = 0; h < Hq; ++h) {
+                    for (int tk_local = 0; tk_local < 2; ++tk_local) {
+                        for (int r_sub = 0; r_sub < 32; ++r_sub) {
+                            const size_t base_off = ink::muse_glimmer_attn_fused_sc_swiz_offset_host(
+                                q_base, h, Hq, tk_local, r_sub, 32);
+                            EXPECT_EQ(base_off & 3u, 0u); // 4-byte aligned uint32_t store
+                            for (int k_in = 0; k_in < 4; ++k_in) {
+                                const int col = h * 8 + tk_local * 4 + k_in;
+                                const size_t ref_a = ink::muse_glimmer_nvfp4_swizzle_idx_host(q_base + r_sub, col, K_s);
+                                EXPECT_EQ(base_off + static_cast<size_t>(k_in), ref_a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. muse_glimmer_fa2_v2_phase_bounds: exhaustive partition & unmasked Phase-2 invariant checks
+        {
+            const int bk = 64;
+            const int bq = 64;
+            for (int T : {32, 64, 186, 512, 2048, 4096}) {
+                for (int W : {0, 32, 2048}) {
+                    for (int sp : {0, 1, 137, 2047, 2048, 2100}) {
+                        const int n_qt = (T + bq - 1) / bq;
+                        for (int qt = 0; qt < n_qt; ++qt) {
+                            const int q_base = qt * bq;
+                            const int q_end = std::min(q_base + bq, T);
+                            const auto b = ink::muse_glimmer_fa2_v2_phase_bounds(q_base, q_end, sp, W, bk);
+                            const int pos_min = sp + q_base;
+                            const int pos_max = sp + q_end - 1;
+                            const int ks_min = (W > 0 && pos_min >= W) ? (pos_min - W + 1) : 0;
+                            const int ks_max = (W > 0 && pos_max >= W) ? (pos_max - W + 1) : 0;
+
+                            EXPECT_EQ(b.k_begin, ks_min);
+                            EXPECT_EQ(b.k_limit, pos_max + 1);
+                            EXPECT_TRUE(b.n_tiles >= 1);
+                            // Exact partition [0, left_end) U [mid_start, mid_end) U [mid_end, n_tiles) == [0, n_tiles)
+                            EXPECT_TRUE(0 <= b.left_end);
+                            EXPECT_EQ(b.left_end, b.mid_start);
+                            EXPECT_TRUE(b.mid_start <= b.mid_end);
+                            EXPECT_TRUE(b.mid_end <= b.n_tiles);
+                            // Total key range covers every valid key for every query in [q_base, q_end)
+                            EXPECT_TRUE(b.k_begin <= ks_min);
+                            EXPECT_TRUE(b.k_begin + b.n_tiles * bk >= b.k_limit);
+                            EXPECT_TRUE(b.k_begin + (b.n_tiles - 1) * bk < b.k_limit);
+                            // Every Phase-2 tile is 100% unmasked & full-length for ALL queries in [q_base, q_end)
+                            for (int t = b.mid_start; t < b.mid_end; ++t) {
+                                const int kv_start = b.k_begin + t * bk;
+                                const int kv_end = kv_start + bk - 1;
+                                EXPECT_TRUE(kv_start >= ks_max);
+                                EXPECT_TRUE(kv_end <= pos_min);
+                                EXPECT_TRUE(kv_start + bk <= b.k_limit);
+                            }
+                            // Phase-1 tiles (if any) must actually touch SWA left boundary (kb < ks_max)
+                            for (int t = 0; t < b.left_end; ++t) {
+                                const int kv_start = b.k_begin + t * bk;
+                                EXPECT_TRUE(kv_start < ks_max);
+                            }
+                            // Phase-3 tiles (if any) must either cross causal diagonal (kv_end > pos_min) or overlap Phase 1
+                            if (b.mid_end > b.mid_start) {
+                                for (int t = b.mid_end; t < b.n_tiles; ++t) {
+                                    const int kv_end = b.k_begin + t * bk + bk - 1;
+                                    EXPECT_TRUE(kv_end > pos_min);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Degenerate empty range
+            const auto empty = ink::muse_glimmer_fa2_v2_phase_bounds(64, 64, 0, 0, 64);
+            EXPECT_EQ(empty.n_tiles, 0);
+            EXPECT_EQ(empty.mid_end, 0);
+        }
+
+        // 5. muse_glimmer_prefill_attn_fused_quant_eligible guard
+        {
+            EXPECT_TRUE(ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 32, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, false, true, true, true)); // kvqsa active only for T<=16
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                false, true, 2048, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, false, 2048, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 31, 128, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 64, 4096, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 0, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4000, false, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, true, false, false, true));
+            EXPECT_TRUE(!ink::muse_glimmer_prefill_attn_fused_quant_eligible(
+                true, true, 2048, 128, 4096, false, false, false, false));
         }
     });
     if (g_matched == 0) {

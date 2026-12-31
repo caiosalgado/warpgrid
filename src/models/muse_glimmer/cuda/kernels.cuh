@@ -270,7 +270,12 @@ void launch_mg_attn_gated(
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
     int t1_attn_fast = 0,
     bool prefill_fast = false,
-    const int32_t* d_real_T = nullptr);
+    const int32_t* d_real_T = nullptr,
+    uint8_t* out_fp4 = nullptr,
+    uint8_t* out_sc_swiz = nullptr,
+    int M_pad = 0,
+    int M_s_pad = 0,
+    int fa2_v2_mode = 0);
 
 void launch_mg_attn_gated_verify_splitk_tc(
     const __nv_bfloat16* q,

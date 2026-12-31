@@ -926,7 +926,8 @@ inline int muse_glimmer_parse_prefill_fast_mode(const char* env_val) {
     if (endp == p) return 0;
     while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
     if (*endp != '\0' || v <= 0) return 0;
-    if (v >= 4) return 4;
+    if (v >= 5) return 5;
+    if (v == 4) return 4;
     if (v == 3) return 3;
     return (v == 2) ? 2 : 1;
 }
@@ -970,13 +971,16 @@ inline constexpr float kMuseGlimmerE4m3InvLut[256] = {
 };
 
 struct MuseGlimmerLongPrefillOpts {
-    bool swiz_fast = false;     // L1: WARPGRID_MG_PREFILL_SWIZ_FAST (0/1; auto-ON if PF>=4 unless explicit 0)
-    int mlp_slice = 0;          // L2: WARPGRID_MG_PREFILL_MLP_SLICE (0=OFF, 1=auto, >1=slices; auto-1 if PF>=4 unless explicit 0)
-    bool fused_qkvg = false;    // L3: WARPGRID_MG_PREFILL_FUSED_QKVG (0/1; auto-ON if PF>=4 unless explicit 0)
-    bool last_layer_m1 = false; // L5: WARPGRID_MG_PREFILL_LAST_LAYER_M1 (0/1; auto-ON if PF>=4 unless explicit 0)
+    bool swiz_fast = false;                // L1: WARPGRID_MG_PREFILL_SWIZ_FAST (0/1; auto-ON if PF>=4 unless explicit 0)
+    int mlp_slice = 0;                     // L2: WARPGRID_MG_PREFILL_MLP_SLICE (0=OFF, 1=auto, >1=slices; auto-1 if PF>=4 unless explicit 0)
+    bool fused_qkvg = false;               // L3: WARPGRID_MG_PREFILL_FUSED_QKVG (0/1; auto-ON if PF>=4 unless explicit 0)
+    bool last_layer_m1 = false;            // L5: WARPGRID_MG_PREFILL_LAST_LAYER_M1 (0/1; auto-ON if PF>=4 unless explicit 0)
+    bool prefill_attn_fused_quant = false; // L4a: WARPGRID_MG_PREFILL_ATTN_FUSED_QUANT (0/1; auto-ON only if PF>=5 unless explicit 0)
+    int prefill_fa2_v2_mode = 0;           // L4b: WARPGRID_MG_PREFILL_FA2_V2 (0=OFF, 1=staggered BQ64/BK64 XOR-swizzled; auto-1 only if PF>=5 unless explicit 0)
 
     constexpr bool any_enabled() const {
-        return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1;
+        return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1 ||
+               prefill_attn_fused_quant || prefill_fa2_v2_mode > 0;
     }
 };
 
@@ -985,13 +989,19 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     int swiz_fast_raw,
     int mlp_slice_raw,
     int fused_qkvg_raw,
-    int last_layer_m1_raw) {
+    int last_layer_m1_raw,
+    int attn_fused_quant_raw = -1,
+    int fa2_v2_raw = -1) {
     MuseGlimmerLongPrefillOpts o{};
     const bool pf4 = (prefill_fast_mode >= 4);
+    const bool pf5 = (prefill_fast_mode >= 5);
     o.swiz_fast = (swiz_fast_raw >= 0) ? (swiz_fast_raw > 0) : pf4;
     o.mlp_slice = (mlp_slice_raw >= 0) ? mlp_slice_raw : (pf4 ? 1 : 0);
     o.fused_qkvg = (fused_qkvg_raw >= 0) ? (fused_qkvg_raw > 0) : pf4;
     o.last_layer_m1 = (last_layer_m1_raw >= 0) ? (last_layer_m1_raw > 0) : pf4;
+    o.prefill_attn_fused_quant = (attn_fused_quant_raw >= 0) ? (attn_fused_quant_raw > 0) : pf5;
+    const int fa2_v = (fa2_v2_raw >= 0) ? fa2_v2_raw : (pf5 ? 1 : 0);
+    o.prefill_fa2_v2_mode = (fa2_v > 0) ? 1 : 0;
     return o;
 }
 
@@ -1000,13 +1010,17 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
     const char* swiz_fast_env,
     const char* mlp_slice_env,
     const char* fused_qkvg_env,
-    const char* last_layer_m1_env) {
+    const char* last_layer_m1_env,
+    const char* attn_fused_quant_env = nullptr,
+    const char* fa2_v2_env = nullptr) {
     return muse_glimmer_long_prefill_opts_resolve(
         prefill_fast_mode,
         muse_glimmer_parse_opt_int_str(swiz_fast_env),
         muse_glimmer_parse_opt_int_str(mlp_slice_env),
         muse_glimmer_parse_opt_int_str(fused_qkvg_env),
-        muse_glimmer_parse_opt_int_str(last_layer_m1_env));
+        muse_glimmer_parse_opt_int_str(last_layer_m1_env),
+        muse_glimmer_parse_opt_int_str(attn_fused_quant_env),
+        muse_glimmer_parse_opt_int_str(fa2_v2_env));
 }
 
 inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int prefill_fast_mode) {
@@ -1015,7 +1029,76 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int pr
         std::getenv("WARPGRID_MG_PREFILL_SWIZ_FAST"),
         std::getenv("WARPGRID_MG_PREFILL_MLP_SLICE"),
         std::getenv("WARPGRID_MG_PREFILL_FUSED_QKVG"),
-        std::getenv("WARPGRID_MG_PREFILL_LAST_LAYER_M1"));
+        std::getenv("WARPGRID_MG_PREFILL_LAST_LAYER_M1"),
+        std::getenv("WARPGRID_MG_PREFILL_ATTN_FUSED_QUANT"),
+        std::getenv("WARPGRID_MG_PREFILL_FA2_V2"));
+}
+
+inline constexpr bool muse_glimmer_prefill_attn_fused_quant_eligible(
+    bool attn_fused_quant_opt,
+    bool use_o_lt_layer,
+    int T,
+    int head_dim,
+    int q_dim,
+    bool verify_splitk_tc_ok,
+    bool kvqsa_loaded,
+    bool has_kvqsa,
+    bool has_act_fp4_and_sc) {
+    return attn_fused_quant_opt &&
+           use_o_lt_layer &&
+           T >= 32 &&
+           head_dim == 128 &&
+           q_dim > 0 && (q_dim & 63) == 0 &&
+           !verify_splitk_tc_ok &&
+           !(kvqsa_loaded && has_kvqsa && T <= 16) &&
+           has_act_fp4_and_sc;
+}
+
+struct MuseGlimmerFa2V2PhaseBounds {
+    int k_begin = 0;
+    int k_limit = 0;
+    int n_tiles = 0;
+    int left_end = 0;
+    int mid_start = 0;
+    int mid_end = 0;
+};
+
+inline constexpr MuseGlimmerFa2V2PhaseBounds muse_glimmer_fa2_v2_phase_bounds(
+    int q_base, int q_end, int start_pos, int sliding_window, int bk) {
+    MuseGlimmerFa2V2PhaseBounds b{};
+    if (q_end <= q_base || bk <= 0) return b;
+    const int pos_min = start_pos + q_base;
+    const int pos_max = start_pos + q_end - 1;
+    b.k_begin = (sliding_window > 0 && pos_min >= sliding_window) ? (pos_min - sliding_window + 1) : 0;
+    b.k_limit = pos_max + 1;
+    if (b.k_limit <= b.k_begin) return b;
+    b.n_tiles = (b.k_limit - b.k_begin + bk - 1) / bk;
+    const int ks_max = (sliding_window > 0 && pos_max >= sliding_window) ? (pos_max - sliding_window + 1) : 0;
+    int left_end = (ks_max > b.k_begin) ? ((ks_max - b.k_begin + bk - 1) / bk) : 0;
+    if (left_end > b.n_tiles) left_end = b.n_tiles;
+    b.left_end = left_end;
+    b.mid_start = left_end;
+    int mid_end = (pos_min + 1 > b.k_begin) ? ((pos_min + 1 - b.k_begin) / bk) : 0;
+    if (mid_end < b.mid_start) mid_end = b.mid_start;
+    if (mid_end > b.n_tiles) mid_end = b.n_tiles;
+    b.mid_end = mid_end;
+    return b;
+}
+
+inline constexpr int muse_glimmer_swiz128_col_host(int r, int c) {
+    return c ^ ((r & 7) << 3);
+}
+
+inline constexpr size_t muse_glimmer_attn_fused_sc_swiz_offset_host(
+    int q_base, int h, int Hq, int tk_local, int r_sub, int bq) {
+    const int tm = q_base >> 7;
+    const int tk = h * 2 + tk_local;
+    const size_t tile_base =
+        (static_cast<size_t>(tm) * static_cast<size_t>(Hq * 2) + static_cast<size_t>(tk)) * 512u;
+    const size_t sub_off = (bq == 64)
+                               ? (static_cast<size_t>((q_base >> 6) & 1) * 8u)
+                               : (static_cast<size_t>((q_base >> 5) & 3) * 4u);
+    return tile_base + static_cast<size_t>(r_sub) * 16u + sub_off;
 }
 
 inline constexpr size_t muse_glimmer_nvfp4_swizzle_idx_host(int row, int col, int K_s_pad) {

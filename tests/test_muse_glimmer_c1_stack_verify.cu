@@ -2898,8 +2898,8 @@ void test_long_prefill_l1235_stack(cudaStream_t st, std::mt19937& rng) {
                 std::memcpy(hgs.data() + (size_t)r * I_slice, h_g.data() + (size_t)r * I + col_off, (size_t)I_slice * 2);
                 std::memcpy(hus.data() + (size_t)r * I_slice, h_u.data() + (size_t)r * I + col_off, (size_t)I_slice * 2);
             }
-            CHECK_CUDA(cudaMemcpyAsync(dg_s, hgs.data(), hgs.size() * 2, cudaMemcpyHostToDevice, st));
-            CHECK_CUDA(cudaMemcpyAsync(du_s, hus.data(), hus.size() * 2, cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpy(dg_s, hgs.data(), hgs.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(du_s, hus.data(), hus.size() * 2, cudaMemcpyHostToDevice));
             ink::launch_mg_swiglu_quant_nvfp4_swiz_slice(
                 dg_s, du_s, df_slic, ds_slic, M_pad, M_pad, M_s_pad, I_slice, I, col_off, st, d_real_M);
         }
@@ -3169,6 +3169,242 @@ void test_long_prefill_l1235_stack(cudaStream_t st, std::mt19937& rng) {
     }
 }
 
+void test_long_prefill_l4_attn_stack(cudaStream_t st, std::mt19937& rng) {
+    const int Hq = 32, Hkv = 2, HD = 128;
+    const int Qdim = Hq * HD;   // 4096
+    const int KVdim = Hkv * HD; // 256
+    const int K_s = Qdim >> 4;  // 256
+    const int max_T = 2048;
+    const int max_M_s_pad = ((max_T + 127) / 128) * 128;
+    const int max_kv_cap = 4608; // covers start_pos=2100 + T=2048 = 4148 without overwrite for W=0
+
+    auto h_q = rand_bf16((size_t)max_T * Qdim, rng, 0.35f);
+    auto h_g = rand_bf16((size_t)max_T * Qdim, rng, 0.6f);
+    auto h_kc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 0.35f);
+    auto h_vc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 0.35f);
+
+    auto* dq = dev_alloc_copy(h_q);
+    auto* dg = dev_alloc_copy(h_g);
+    auto* dkc = dev_alloc_copy(h_kc);
+    auto* dvc = dev_alloc_copy(h_vc);
+
+    __nv_bfloat16 *dout_ref = nullptr, *dout_v2 = nullptr;
+    uint8_t *df_fus = nullptr, *ds_fus = nullptr, *df_ref = nullptr, *ds_ref = nullptr;
+    int32_t *d_pos = nullptr, *d_real_T = nullptr;
+    const size_t max_fp4_bytes = (size_t)max_M_s_pad * (size_t)(Qdim >> 1);
+    const size_t max_sc_bytes = (size_t)max_M_s_pad * (size_t)K_s;
+    CHECK_CUDA(cudaMalloc(&dout_ref, (size_t)max_T * Qdim * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&dout_v2, (size_t)max_T * Qdim * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&df_fus, max_fp4_bytes));
+    CHECK_CUDA(cudaMalloc(&ds_fus, max_sc_bytes));
+    CHECK_CUDA(cudaMalloc(&df_ref, max_fp4_bytes));
+    CHECK_CUDA(cudaMalloc(&ds_ref, max_sc_bytes));
+    CHECK_CUDA(cudaMalloc(&d_pos, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_real_T, sizeof(int32_t)));
+
+    auto verify_tail_zero = [&](const std::vector<uint8_t>& fp4,
+                                const std::vector<uint8_t>& sc_swiz,
+                                int real_T, int M_pad, int M_s_pad) {
+        const size_t row_fp4 = (size_t)(Qdim >> 1);
+        for (int r = real_T; r < M_pad; ++r) {
+            for (size_t c = 0; c < row_fp4; ++c) {
+                REQUIRE(fp4[(size_t)r * row_fp4 + c] == 0u);
+            }
+        }
+        // Bytes in [M_pad, M_s_pad) of fp4 MUST remain untouched sentinel 0xEE (d_act_fp4 only has M_pad rows).
+        for (int r = M_pad; r < M_s_pad; ++r) {
+            for (size_t c = 0; c < row_fp4; ++c) {
+                REQUIRE(fp4[(size_t)r * row_fp4 + c] == 0xEEu);
+            }
+        }
+        for (int r = real_T; r < M_s_pad; ++r) {
+            for (int b = 0; b < K_s; ++b) {
+                REQUIRE(sc_swiz[ink::muse_glimmer_nvfp4_swizzle_idx_host(r, b, K_s)] == 0u);
+            }
+        }
+    };
+
+    // 1. L4a on fast_tc (BQ=32 & BQ=64): fused attn->NVFP4_swiz vs fast_tc(BF16) -> quant_bf16_to_nvfp4_swiz
+    {
+        struct CaseL4a {
+            int T_launch;
+            int real_T;
+            bool use_dev_real_T;
+            int W;
+            int start_pos;
+            int kv_cap;
+        };
+        const CaseL4a cases[] = {
+            {64,   50,   true,  0,    0,    4608}, // BQ=32, d_real_T<64 bucket, tail zeroing
+            {64,   50,   true,  2048, 2100, 2560}, // BQ=32, d_real_T<64, SWA + kv_cap wrap
+            {128,  128,  false, 0,    137,  4608}, // BQ=32, Full
+            {384,  384,  false, 2048, 2100, 2560}, // BQ=32 boundary, SWA + wrap
+            {512,  512,  false, 0,    0,    4608}, // BQ=64, Full
+            {512,  512,  false, 2048, 2100, 2560}, // BQ=64, SWA + wrap
+            {1450, 1450, false, 0,    137,  4608}, // BQ=64, non-multiple of 64/128, Full
+            {1450, 1450, false, 2048, 2100, 2560}, // BQ=64, non-multiple, SWA + wrap
+            {2048, 2048, false, 0,    0,    4608}, // BQ=64, Full
+            {2048, 2048, false, 2048, 2100, 2560}, // BQ=64, SWA + wrap
+        };
+        double min_cos_ref = 1.0, min_cos_bf16 = 1.0;
+        for (const auto& c : cases) {
+            const int M_pad = ((c.T_launch + 15) / 16) * 16;
+            const int M_s_pad = ((M_pad + 127) / 128) * 128;
+            const size_t fp4_alloc = (size_t)M_s_pad * (size_t)(Qdim >> 1);
+            const size_t sc_bytes = (size_t)M_s_pad * (size_t)K_s;
+            CHECK_CUDA(cudaMemcpyAsync(d_pos, &c.start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpyAsync(d_real_T, &c.real_T, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemsetAsync(df_fus, 0xEE, fp4_alloc, st));
+            CHECK_CUDA(cudaMemsetAsync(ds_fus, 0x11, sc_bytes, st));
+            CHECK_CUDA(cudaMemsetAsync(df_ref, 0xEE, fp4_alloc, st));
+            CHECK_CUDA(cudaMemsetAsync(ds_ref, 0x11, sc_bytes, st));
+
+            const int32_t* dev_pos = c.use_dev_real_T ? d_pos : nullptr;
+            const int32_t* dev_rt = c.use_dev_real_T ? d_real_T : nullptr;
+
+            // Reference: fast_tc (BF16) -> quant_bf16_to_nvfp4_swiz
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout_ref, dev_pos, c.start_pos, c.T_launch, Hq, Hkv, HD, c.kv_cap,
+                c.W, st, nullptr, 0, true, dev_rt);
+            ink::launch_mg_quant_bf16_to_nvfp4_swiz(
+                dout_ref, df_ref, ds_ref, c.T_launch, M_pad, M_s_pad, Qdim, st, dev_rt, true);
+
+            // L4a fused on fast_tc (fa2_v2_mode=0)
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, nullptr, dev_pos, c.start_pos, c.T_launch, Hq, Hkv, HD, c.kv_cap,
+                c.W, st, nullptr, 0, true, dev_rt, df_fus, ds_fus, M_pad, M_s_pad, 0);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<uint8_t> h_ff(fp4_alloc), h_sf(sc_bytes), h_fr(fp4_alloc), h_sr(sc_bytes);
+            std::vector<__nv_bfloat16> h_ref_bf16((size_t)c.real_T * Qdim);
+            CHECK_CUDA(cudaMemcpy(h_ff.data(), df_fus, fp4_alloc, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sf.data(), ds_fus, sc_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_fr.data(), df_ref, fp4_alloc, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sr.data(), ds_ref, sc_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_ref_bf16.data(), dout_ref, h_ref_bf16.size() * 2, cudaMemcpyDeviceToHost));
+
+            verify_tail_zero(h_ff, h_sf, c.real_T, M_pad, M_s_pad);
+            const auto dq_fus = dequant_nvfp4_swiz_host(h_ff, h_sf, c.real_T, Qdim);
+            const auto dq_ref = dequant_nvfp4_swiz_host(h_fr, h_sr, c.real_T, Qdim);
+            std::vector<float> f_bf16(h_ref_bf16.size());
+            for (size_t i = 0; i < f_bf16.size(); ++i) f_bf16[i] = __bfloat162float(h_ref_bf16[i]);
+
+            const double cos_ref = f32_cosine_sim(dq_fus, dq_ref);
+            const double cos_bf16 = f32_cosine_sim(dq_fus, f_bf16);
+            if (cos_ref < min_cos_ref) min_cos_ref = cos_ref;
+            if (cos_bf16 < min_cos_bf16) min_cos_bf16 = cos_bf16;
+            REQUIRE(cos_ref > 0.999);
+            REQUIRE(cos_bf16 > 0.998);
+        }
+        printf("[PASS] L4a fast_tc fused NVFP4_swiz (BQ=32 & BQ=64, 10 cases, Full/SWA/wrap/d_real_T): min_cos_vs_ref=%.6f min_cos_vs_bf16=%.6f, exact tail zero!\n",
+               min_cos_ref, min_cos_bf16);
+    }
+
+    // 2. L4b (FA2_V2=1, non-fused BF16) vs fast_tc across T in {400, 512, 1450, 2048}, Full/SWA, start_pos in {0, 137, 2100}
+    {
+        double min_cos = 1.0;
+        float worst_max_abs = 0.0f;
+        const int Ts[] = {400, 512, 1450, 2048};
+        const int Ws[] = {0, 2048};
+        const int sps[] = {0, 137, 2100};
+        for (int T : Ts) {
+            for (int W : Ws) {
+                for (int sp : sps) {
+                    const int kv_cap = (W > 0) ? 2560 : 4608; // W=2048 + sp=2100 wraps kv_cap=2560!
+                    ink::launch_mg_attn_gated(
+                        dq, dg, dkc, dvc, dout_ref, nullptr, sp, T, Hq, Hkv, HD, kv_cap,
+                        W, st, nullptr, 0, true, nullptr, nullptr, nullptr, 0, 0, 0);
+                    ink::launch_mg_attn_gated(
+                        dq, dg, dkc, dvc, dout_v2, nullptr, sp, T, Hq, Hkv, HD, kv_cap,
+                        W, st, nullptr, 0, true, nullptr, nullptr, nullptr, 0, 0, 1);
+                    CHECK_CUDA(cudaStreamSynchronize(st));
+
+                    std::vector<__nv_bfloat16> o_ref((size_t)T * Qdim), o_v2((size_t)T * Qdim);
+                    CHECK_CUDA(cudaMemcpy(o_ref.data(), dout_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(o_v2.data(), dout_v2, o_v2.size() * 2, cudaMemcpyDeviceToHost));
+
+                    float ma = 0.0f;
+                    const double cs = bf16_cosine_sim(o_ref, o_v2, &ma);
+                    if (cs < min_cos) min_cos = cs;
+                    if (ma > worst_max_abs) worst_max_abs = ma;
+                    REQUIRE(ma < 2e-2f);
+                    REQUIRE(cs > 0.99999);
+                }
+            }
+        }
+        printf("[PASS] L4b FA2_V2 BF16 (24 cases, T=400..2048, Full/SWA, sp=0/137/2100 wrap): min_cos=%.7f max_abs=%.6f\n",
+               min_cos, worst_max_abs);
+    }
+
+    // 3. L4a + L4b combined (FA2_V2=1, FUSE_NVFP4_SWIZ=true) vs fast_tc BF16 reference + exact tail zeroing
+    {
+        struct CaseL4ab {
+            int T_launch;
+            int real_T;
+            bool use_dev_real_T;
+            int W;
+            int start_pos;
+            int kv_cap;
+        };
+        const CaseL4ab cases[] = {
+            {400,  400,  false, 0,    0,    4608},
+            {512,  400,  true,  2048, 2100, 2560}, // d_real_T<512 bucket + reverse active tiles + tail zero CTA + wrap!
+            {512,  512,  false, 0,    137,  4608},
+            {1450, 1450, false, 0,    0,    4608},
+            {1450, 1450, false, 2048, 2100, 2560},
+            {2048, 2048, false, 0,    137,  4608},
+            {2048, 2048, false, 2048, 2100, 2560},
+        };
+        double min_cos = 1.0;
+        for (const auto& c : cases) {
+            const int M_pad = ((c.T_launch + 15) / 16) * 16;
+            const int M_s_pad = ((M_pad + 127) / 128) * 128;
+            const size_t fp4_alloc = (size_t)M_s_pad * (size_t)(Qdim >> 1);
+            const size_t sc_bytes = (size_t)M_s_pad * (size_t)K_s;
+            CHECK_CUDA(cudaMemcpyAsync(d_pos, &c.start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpyAsync(d_real_T, &c.real_T, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemsetAsync(df_fus, 0xEE, fp4_alloc, st));
+            CHECK_CUDA(cudaMemsetAsync(ds_fus, 0x11, sc_bytes, st));
+
+            const int32_t* dev_pos = c.use_dev_real_T ? d_pos : nullptr;
+            const int32_t* dev_rt = c.use_dev_real_T ? d_real_T : nullptr;
+
+            // Reference: fast_tc BF16
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout_ref, dev_pos, c.start_pos, c.T_launch, Hq, Hkv, HD, c.kv_cap,
+                c.W, st, nullptr, 0, true, dev_rt);
+
+            // L4a + L4b combined
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, nullptr, dev_pos, c.start_pos, c.T_launch, Hq, Hkv, HD, c.kv_cap,
+                c.W, st, nullptr, 0, true, dev_rt, df_fus, ds_fus, M_pad, M_s_pad, 1);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<uint8_t> h_ff(fp4_alloc), h_sf(sc_bytes);
+            std::vector<__nv_bfloat16> h_ref_bf16((size_t)c.real_T * Qdim);
+            CHECK_CUDA(cudaMemcpy(h_ff.data(), df_fus, fp4_alloc, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sf.data(), ds_fus, sc_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_ref_bf16.data(), dout_ref, h_ref_bf16.size() * 2, cudaMemcpyDeviceToHost));
+
+            verify_tail_zero(h_ff, h_sf, c.real_T, M_pad, M_s_pad);
+            const auto dq_fus = dequant_nvfp4_swiz_host(h_ff, h_sf, c.real_T, Qdim);
+            std::vector<float> f_bf16(h_ref_bf16.size());
+            for (size_t i = 0; i < f_bf16.size(); ++i) f_bf16[i] = __bfloat162float(h_ref_bf16[i]);
+
+            const double cs = f32_cosine_sim(dq_fus, f_bf16);
+            if (cs < min_cos) min_cos = cs;
+            REQUIRE(cs > 0.998);
+        }
+        printf("[PASS] L4a+L4b FA2_V2 fused NVFP4_swiz (7 cases, T=400..2048, Full/SWA/wrap/d_real_T): min_cos=%.6f, exact tail zero!\n",
+               min_cos);
+    }
+
+    cudaFree(dq); cudaFree(dg); cudaFree(dkc); cudaFree(dvc);
+    cudaFree(dout_ref); cudaFree(dout_v2);
+    cudaFree(df_fus); cudaFree(ds_fus); cudaFree(df_ref); cudaFree(ds_ref);
+    cudaFree(d_pos); cudaFree(d_real_T);
+}
+
 int main() {
     cudaStream_t st = nullptr;
     CHECK_CUDA(cudaStreamCreate(&st));
@@ -3188,8 +3424,9 @@ int main() {
     test_unified_v3_stack(st, rng);
     test_prefill_fast_ttft_stack(st, rng);
     test_long_prefill_l1235_stack(st, rng);
+    test_long_prefill_l4_attn_stack(st, rng);
 
     CHECK_CUDA(cudaStreamDestroy(st));
-    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 + PREFILL_FAST + L1235 CUDA VERIFY TESTS PASSED!\n");
+    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 + PREFILL_FAST + L1235 + L4 CUDA VERIFY TESTS PASSED!\n");
     return 0;
 }
