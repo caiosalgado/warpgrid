@@ -64,6 +64,7 @@ struct MuseGlimmerLayerWeightsCuda {
 
     MuseGlimmerNvfp4Weight mlp_gate_proj;
     MuseGlimmerNvfp4Weight mlp_up_proj;
+    MuseGlimmerNvfp4Weight mlp_gate_up_proj; // owning fused [2*I, D] NVFP4 weight when fused_gate_up is enabled
     MuseGlimmerNvfp4Weight mlp_down_proj;
 
     bool has_kvqsa = false;
@@ -158,10 +159,13 @@ public:
         cublasLtMatrixLayout_t layoutB = nullptr;
         cublasLtMatrixLayout_t layoutD = nullptr;
         cublasLtMatmulAlgo_t algo{};
+        bool autotuned = false;
     };
     std::unordered_map<uint64_t, Fp4LtPlan> fp4_lt_plans;
     void* d_lt_workspace = nullptr;
     static constexpr size_t kLtWorkspaceBytes = 32ull * 1024ull * 1024ull;
+    static constexpr size_t kLtAutotuneWorkspaceBytes = 64ull * 1024ull * 1024ull;
+    size_t lt_workspace_bytes_ = kLtWorkspaceBytes;
     uint8_t* d_act_fp4 = nullptr;
     uint8_t* d_act_sc_swiz = nullptr;
     bool has_blackwell_tc = false;
@@ -270,6 +274,7 @@ public:
     __nv_bfloat16* d_gate = nullptr;
     __nv_bfloat16* d_attn_out = nullptr;
     __nv_bfloat16* d_sub_out = nullptr;
+    __nv_bfloat16* d_mlp_gate_up = nullptr; // contiguous [2 * max_T * I] backing d_mlp_gate and d_mlp_up
     __nv_bfloat16* d_mlp_gate = nullptr;
     __nv_bfloat16* d_mlp_up = nullptr;
     __nv_bfloat16* d_mlp_act = nullptr;
@@ -673,6 +678,9 @@ private:
         const std::string& lp, int full_Qdim, int full_KVdim, int D,
         int q_row_start, int Qdim, int kv_row_start, int KVdim,
         MuseGlimmerLayerWeightsCuda& lw);
+    void load_nvfp4_gate_up_fused_sharded(
+        const std::string& lp, int full_I, int D, int inter_row_start, int I,
+        MuseGlimmerLayerWeightsCuda& lw);
     void reset_cache_local(int slot_id);
     int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     int32_t forward_and_sample_impl(const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id);
@@ -687,7 +695,8 @@ private:
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits_flat);
     const Fp4LtPlan& ensure_fp4_lt_plan(
-        int M_pad, int N, int K, const uint8_t* a_scale_ptr, const uint8_t* b_scale_ptr = nullptr);
+        int M_pad, int N, int K, const uint8_t* a_scale_ptr, const uint8_t* b_scale_ptr = nullptr,
+        const void* a_ptr_opt = nullptr, const void* b_ptr_opt = nullptr, void* d_ptr_opt = nullptr);
     void prewarm_decode_lt_plans(int B);
     void prewarm_prefill_lt_plans(int T_bucket);
     void prewarm_verify_lm_head_lt_plan(int L);

@@ -275,7 +275,9 @@ void launch_mg_attn_gated(
     uint8_t* out_sc_swiz = nullptr,
     int M_pad = 0,
     int M_s_pad = 0,
-    int fa2_v2_mode = 0);
+    int fa2_v2_mode = 0,
+    int gate_row_stride = 0,
+    float gate_scale = 1.0f);
 
 void launch_mg_attn_gated_verify_splitk_tc(
     const __nv_bfloat16* q,
@@ -515,7 +517,10 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
     int I,
     cudaStream_t stream,
     const int32_t* d_real_M = nullptr,
-    bool swiz_fast = false);
+    bool swiz_fast = false,
+    int row_stride = 0,
+    float scale_gate = 1.0f,
+    float scale_up = 1.0f);
 
 void launch_mg_swiglu_quant_nvfp4_swiz_slice(
     const __nv_bfloat16* gate_slice,

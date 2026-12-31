@@ -972,15 +972,19 @@ inline constexpr float kMuseGlimmerE4m3InvLut[256] = {
 
 struct MuseGlimmerLongPrefillOpts {
     bool swiz_fast = false;                // L1: WARPGRID_MG_PREFILL_SWIZ_FAST (0/1; auto-ON if PF>=4 unless explicit 0)
-    int mlp_slice = 0;                     // L2: WARPGRID_MG_PREFILL_MLP_SLICE (0=OFF, 1=auto, >1=slices; auto-1 if PF>=4 unless explicit 0)
+    int mlp_slice = 0;                     // L2: WARPGRID_MG_PREFILL_MLP_SLICE (0=OFF, 1=auto, >1=slices; auto-1 if PF==4, auto-0 if PF>=5 unless explicit override)
     bool fused_qkvg = false;               // L3: WARPGRID_MG_PREFILL_FUSED_QKVG (0/1; auto-ON if PF>=4 unless explicit 0)
     bool last_layer_m1 = false;            // L5: WARPGRID_MG_PREFILL_LAST_LAYER_M1 (0/1; auto-ON if PF>=4 unless explicit 0)
     bool prefill_attn_fused_quant = false; // L4a: WARPGRID_MG_PREFILL_ATTN_FUSED_QUANT (0/1; auto-ON only if PF>=5 unless explicit 0)
     int prefill_fa2_v2_mode = 0;           // L4b: WARPGRID_MG_PREFILL_FA2_V2 (0=OFF, 1=staggered BQ64/BK64 XOR-swizzled; auto-1 only if PF>=5 unless explicit 0)
+    bool lt_autotune = false;              // L6a: WARPGRID_MG_PREFILL_LT_AUTOTUNE (0/1; auto-ON only if PF>=5 unless explicit 0)
+    bool qkvg_zero_copy_g = false;         // L6b: WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G (0/1; auto-ON only if PF>=5 unless explicit 0)
+    bool fused_gate_up = false;            // L6c: WARPGRID_MG_PREFILL_FUSED_GATE_UP (0/1; auto-ON only if PF>=5 unless explicit 0)
 
     constexpr bool any_enabled() const {
         return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1 ||
-               prefill_attn_fused_quant || prefill_fa2_v2_mode > 0;
+               prefill_attn_fused_quant || prefill_fa2_v2_mode > 0 ||
+               lt_autotune || qkvg_zero_copy_g || fused_gate_up;
     }
 };
 
@@ -991,17 +995,24 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     int fused_qkvg_raw,
     int last_layer_m1_raw,
     int attn_fused_quant_raw = -1,
-    int fa2_v2_raw = -1) {
+    int fa2_v2_raw = -1,
+    int lt_autotune_raw = -1,
+    int qkvg_zero_copy_g_raw = -1,
+    int fused_gate_up_raw = -1) {
     MuseGlimmerLongPrefillOpts o{};
     const bool pf4 = (prefill_fast_mode >= 4);
     const bool pf5 = (prefill_fast_mode >= 5);
     o.swiz_fast = (swiz_fast_raw >= 0) ? (swiz_fast_raw > 0) : pf4;
-    o.mlp_slice = (mlp_slice_raw >= 0) ? mlp_slice_raw : (pf4 ? 1 : 0);
+    // PF==4 keeps Wave 1 mlp_slice=1; PF>=5 defaults mlp_slice=0 (MLP_SLICE=0 saved -3.55ms @ 4K on RTX).
+    o.mlp_slice = (mlp_slice_raw >= 0) ? mlp_slice_raw : ((prefill_fast_mode == 4) ? 1 : 0);
     o.fused_qkvg = (fused_qkvg_raw >= 0) ? (fused_qkvg_raw > 0) : pf4;
     o.last_layer_m1 = (last_layer_m1_raw >= 0) ? (last_layer_m1_raw > 0) : pf4;
     o.prefill_attn_fused_quant = (attn_fused_quant_raw >= 0) ? (attn_fused_quant_raw > 0) : pf5;
     const int fa2_v = (fa2_v2_raw >= 0) ? fa2_v2_raw : (pf5 ? 1 : 0);
     o.prefill_fa2_v2_mode = (fa2_v > 0) ? 1 : 0;
+    o.lt_autotune = (lt_autotune_raw >= 0) ? (lt_autotune_raw > 0) : pf5;
+    o.qkvg_zero_copy_g = (qkvg_zero_copy_g_raw >= 0) ? (qkvg_zero_copy_g_raw > 0) : pf5;
+    o.fused_gate_up = (fused_gate_up_raw >= 0) ? (fused_gate_up_raw > 0) : pf5;
     return o;
 }
 
@@ -1012,7 +1023,10 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
     const char* fused_qkvg_env,
     const char* last_layer_m1_env,
     const char* attn_fused_quant_env = nullptr,
-    const char* fa2_v2_env = nullptr) {
+    const char* fa2_v2_env = nullptr,
+    const char* lt_autotune_env = nullptr,
+    const char* qkvg_zero_copy_g_env = nullptr,
+    const char* fused_gate_up_env = nullptr) {
     return muse_glimmer_long_prefill_opts_resolve(
         prefill_fast_mode,
         muse_glimmer_parse_opt_int_str(swiz_fast_env),
@@ -1020,7 +1034,10 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
         muse_glimmer_parse_opt_int_str(fused_qkvg_env),
         muse_glimmer_parse_opt_int_str(last_layer_m1_env),
         muse_glimmer_parse_opt_int_str(attn_fused_quant_env),
-        muse_glimmer_parse_opt_int_str(fa2_v2_env));
+        muse_glimmer_parse_opt_int_str(fa2_v2_env),
+        muse_glimmer_parse_opt_int_str(lt_autotune_env),
+        muse_glimmer_parse_opt_int_str(qkvg_zero_copy_g_env),
+        muse_glimmer_parse_opt_int_str(fused_gate_up_env));
 }
 
 inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int prefill_fast_mode) {
@@ -1031,7 +1048,80 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int pr
         std::getenv("WARPGRID_MG_PREFILL_FUSED_QKVG"),
         std::getenv("WARPGRID_MG_PREFILL_LAST_LAYER_M1"),
         std::getenv("WARPGRID_MG_PREFILL_ATTN_FUSED_QUANT"),
-        std::getenv("WARPGRID_MG_PREFILL_FA2_V2"));
+        std::getenv("WARPGRID_MG_PREFILL_FA2_V2"),
+        std::getenv("WARPGRID_MG_PREFILL_LT_AUTOTUNE"),
+        std::getenv("WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G"),
+        std::getenv("WARPGRID_MG_PREFILL_FUSED_GATE_UP"));
+}
+
+inline constexpr bool muse_glimmer_lt_autotune_eligible(
+    bool lt_autotune_opt,
+    int M_pad,
+    bool has_device_ptrs,
+    bool stream_capturing) {
+    return lt_autotune_opt && M_pad >= 128 && has_device_ptrs && !stream_capturing;
+}
+
+inline constexpr bool muse_glimmer_qkvg_zero_copy_g_eligible(
+    bool qkvg_zero_copy_g_opt,
+    bool use_fused_qkvg_lt,
+    int T,
+    int head_dim,
+    bool kv_int2_layer,
+    bool verify_splitk_tc_ok,
+    bool kvqsa_loaded,
+    bool has_kvqsa,
+    bool uses_fast_or_v2_attn) {
+    return qkvg_zero_copy_g_opt &&
+           use_fused_qkvg_lt &&
+           T >= 32 &&
+           head_dim == 128 &&
+           !kv_int2_layer &&
+           !verify_splitk_tc_ok &&
+           !(kvqsa_loaded && has_kvqsa && T <= 16) &&
+           uses_fast_or_v2_attn;
+}
+
+inline constexpr bool muse_glimmer_fused_gate_up_load_eligible(
+    bool fused_gate_up_opt, bool use_nvfp4_tc_prefill, int I, int D) {
+    return fused_gate_up_opt && use_nvfp4_tc_prefill &&
+           I > 0 && D > 0 && (I % 128) == 0 && (D % 64) == 0;
+}
+
+struct MuseGlimmerFusedGateUpLayout {
+    int N_total = 0;
+    size_t gate_fp4_off = 0u;
+    size_t up_fp4_off = 0u;
+    size_t gate_sc_off = 0u;
+    size_t up_sc_off = 0u;
+    size_t total_fp4_bytes = 0u;
+    size_t total_sc_bytes = 0u;
+};
+
+inline constexpr MuseGlimmerFusedGateUpLayout muse_glimmer_fused_gate_up_layout(int I, int D) {
+    MuseGlimmerFusedGateUpLayout l{};
+    if (I <= 0 || D <= 0 || (I % 128) != 0 || (D % 64) != 0) {
+        return l;
+    }
+    const size_t w_row = static_cast<size_t>(D >> 1);
+    const size_t s_row = static_cast<size_t>(D >> 4);
+    l.N_total = 2 * I;
+    l.gate_fp4_off = 0u;
+    l.up_fp4_off = static_cast<size_t>(I) * w_row;
+    l.gate_sc_off = 0u;
+    l.up_sc_off = static_cast<size_t>(I) * s_row;
+    l.total_fp4_bytes = static_cast<size_t>(l.N_total) * w_row;
+    l.total_sc_bytes = static_cast<size_t>(l.N_total) * s_row;
+    return l;
+}
+
+inline float muse_glimmer_fused_pair_alpha_ref(float gs_a, float gs_b) {
+    const float aa = std::isfinite(gs_a) ? std::fabs(gs_a) : 0.0f;
+    const float ab = std::isfinite(gs_b) ? std::fabs(gs_b) : 0.0f;
+    const float m = std::max(aa, ab);
+    if (!(m > 0.0f)) return 1.0f;
+    if (aa > 0.0f && m <= aa * 64.0f) return gs_a;
+    return m;
 }
 
 inline constexpr bool muse_glimmer_prefill_attn_fused_quant_eligible(
