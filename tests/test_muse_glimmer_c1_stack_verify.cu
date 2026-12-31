@@ -4024,22 +4024,28 @@ void test_wave5_l1_sc4_and_solo_gpu_sample(cudaStream_t st, std::mt19937& rng) {
                 ++matches;
             }
         }
-        // Also verify preserve_cpu_order sentinel (top_p=1.0, top_k=0 -> returns -1 for host fallback)
+        // Also verify no_sort_path exact GPU sampling (top_p=1.0, top_k=0 -> exact CPU match on GPU)
         {
+            std::mt19937 rng_cpu(777u);
+            std::mt19937 rng_gpu(777u);
+            const int32_t cpu_tok = ink::sample_token(
+                h_logits.data(), V, 0.8f, 1.0f, rng_cpu, 0.0f, -1, 0.0f, 0, 0.0f);
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
             ink::MgSampleRowParams rp{};
             rp.temp = 0.8f;
             rp.top_p = 1.0f;
             rp.min_p = 0.0f;
             rp.top_k = 0;
             rp.bias_tok = -1;
-            rp.uniform_u = 0.5;
+            rp.uniform_u = udist(rng_gpu);
             CHECK_CUDA(cudaMemcpyAsync(d_params, &rp, sizeof(rp), cudaMemcpyHostToDevice, st));
             ink::launch_mg_sample_f32_batch(
                 d_logits, 1, V, d_params, nullptr, nullptr, d_out, st, true, nullptr);
-            int32_t gpu_tok = 999;
+            int32_t gpu_tok = -1;
             CHECK_CUDA(cudaMemcpyAsync(&gpu_tok, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
             CHECK_CUDA(cudaStreamSynchronize(st));
-            REQUIRE(gpu_tok == -1);
+            REQUIRE(gpu_tok == cpu_tok);
+            ++matches;
         }
 
         cudaFree(d_logits);
