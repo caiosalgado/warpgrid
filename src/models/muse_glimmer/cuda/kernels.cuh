@@ -16,7 +16,8 @@ void launch_mg_embed_norm_nvfp4(
     int D,
     int vocab_size,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_real_T = nullptr);
 
 void launch_mg_rmsnorm(
     const __nv_bfloat16* x,
@@ -27,7 +28,12 @@ void launch_mg_rmsnorm(
     float eps,
     bool centered,
     cudaStream_t stream,
-    __half* out_half_scaled = nullptr);
+    __half* out_half_scaled = nullptr,
+    uint8_t* out_fp4 = nullptr,
+    uint8_t* out_sc_swiz = nullptr,
+    int M_pad = 0,
+    int M_s_pad = 0,
+    const int32_t* d_real_rows = nullptr);
 
 void launch_mg_centered_rmsnorm_residual_add(
     const __nv_bfloat16* sub_out,
@@ -52,7 +58,13 @@ void launch_mg_post_norm_res_pre_norm(
     cudaStream_t stream,
     __nv_bfloat16* aux_tap_out = nullptr,
     __half* next_norm_half_scaled = nullptr,
-    bool fast_reg_cache = false);
+    bool fast_reg_cache = false,
+    uint8_t* next_norm_fp4 = nullptr,
+    uint8_t* next_norm_sc_swiz = nullptr,
+    int M_pad = 0,
+    int M_s_pad = 0,
+    const int32_t* d_real_rows = nullptr,
+    bool last_row_only = false);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -208,7 +220,8 @@ void launch_mg_qk_norm_rope_kv_write(
     float qk_scale_factor,
     cudaStream_t stream,
     const float* d_inv_freq = nullptr,
-    bool fast_1warp = false);
+    bool fast_1warp = false,
+    const int32_t* d_real_T = nullptr);
 
 void launch_mg_qk_norm_rope_kv_write_batch(
     __nv_bfloat16* q,
@@ -254,7 +267,8 @@ void launch_mg_attn_gated(
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
     int t1_attn_fast = 0,
-    bool prefill_fast = false);
+    bool prefill_fast = false,
+    const int32_t* d_real_T = nullptr);
 
 void launch_mg_attn_gated_verify_splitk_tc(
     const __nv_bfloat16* q,
@@ -479,7 +493,8 @@ void launch_mg_quant_bf16_to_nvfp4_swiz(
     int M_pad,
     int M_s_pad,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_real_M = nullptr);
 
 void launch_mg_swiglu_quant_nvfp4_swiz(
     const __nv_bfloat16* gate,
@@ -490,7 +505,8 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
     int M_pad,
     int M_s_pad,
     int I,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_real_M = nullptr);
 
 void launch_mg_rdma_pack_bf16_signal(
     const __nv_bfloat16* src,

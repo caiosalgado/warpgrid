@@ -257,6 +257,7 @@ public:
 
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;
+    int32_t* d_real_T = nullptr;
     int32_t* d_out_ids = nullptr;
     __nv_bfloat16* d_hidden = nullptr;
     __nv_bfloat16* d_norm = nullptr;
@@ -335,6 +336,8 @@ public:
     size_t dry_buf_cap_ = 0;
 
     int32_t* h_tokens_pinned = nullptr;
+    int32_t* h_prefill_tokens_pinned_ = nullptr;
+    int32_t* h_prefill_meta_pinned_ = nullptr;
     int32_t* h_slots_pinned = nullptr;
     int32_t* h_positions_pinned = nullptr;
     int32_t* h_out_ids_pinned = nullptr;
@@ -350,6 +353,8 @@ public:
     std::vector<cudaGraphExec_t> batch_decode_cascade_logits_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_logits_graphs;
+    std::vector<std::array<cudaGraphExec_t, 3>> prefill_graphs;
+    std::vector<std::array<bool, 3>> prefill_graph_failed_;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
     std::vector<size_t> slot_ngram_pre_verify_len;
@@ -676,20 +681,24 @@ private:
         int B, std::vector<float>& h_logits_flat);
     const Fp4LtPlan& ensure_fp4_lt_plan(int M_pad, int N, int K, const uint8_t* a_scale_ptr);
     void prewarm_decode_lt_plans(int B);
+    void prewarm_prefill_lt_plans(int T_bucket);
     void prewarm_verify_lm_head_lt_plan(int L);
+    bool try_launch_short_prefill_graph(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void launch_t1_argmax_f32();
     void launch_verify_argmax_f32(int rows);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
                      const __half* pre_scaled_x = nullptr, bool force_coal256_v2 = false, int max_split_k = 4,
                      bool force_coal256_v3 = false, int* out_unreduced_sk = nullptr);
-    void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
+    void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C,
+                              bool reuse_quant_x = false, const int32_t* d_real_M = nullptr);
     void ensure_pp_taps_buffer(size_t need_bytes);
     void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);
     void collect_local_pp_taps(const std::vector<uint16_t>& local_taps, int num_rows, PpTapBundle& out);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
                             int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true,
                             int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
-                            bool fused_greedy_argmax = false);
+                            bool fused_greedy_argmax = false,
+                            const int32_t* d_real_T = nullptr, const int32_t* d_pos_override = nullptr);
     void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,

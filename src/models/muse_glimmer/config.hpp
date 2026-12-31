@@ -926,7 +926,8 @@ inline int muse_glimmer_parse_prefill_fast_mode(const char* env_val) {
     if (endp == p) return 0;
     while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
     if (*endp != '\0' || v <= 0) return 0;
-    return (v >= 2) ? 2 : 1;
+    if (v >= 3) return 3;
+    return (v == 2) ? 2 : 1;
 }
 
 inline bool muse_glimmer_parse_prefill_coalesce_adaptive(const char* env_val) {
@@ -942,6 +943,43 @@ inline constexpr int muse_glimmer_prefill_coalesce_probe_us(int coalesce_us, boo
 inline constexpr int muse_glimmer_prefill_attn_min_t_effective(int base_min_t, int prefill_fast_mode) {
     if (prefill_fast_mode >= 2 && base_min_t > 64) return 64;
     return base_min_t;
+}
+
+inline constexpr int muse_glimmer_prefill_mlp_min_t_effective(int base_min_t, int prefill_fast_mode) {
+    if (prefill_fast_mode >= 3 && base_min_t > 64) return 64;
+    return base_min_t;
+}
+
+inline constexpr bool muse_glimmer_prefill_fused_norm_swiz_eligible(int prefill_fast_mode, int D) {
+    return prefill_fast_mode >= 3 && D > 0 && (D & 63) == 0 && (D >> 3) <= 1024;
+}
+
+inline constexpr int muse_glimmer_prefill_graph_bucket(int T, int max_batch_tokens) {
+    if (T < 17 || T > 256 || max_batch_tokens < 256) return 0;
+    if (T <= 64) return 64;
+    if (T <= 128) return 128;
+    return 256;
+}
+
+inline constexpr int muse_glimmer_prefill_graph_bucket_idx(int T_bucket) {
+    if (T_bucket == 64) return 0;
+    if (T_bucket == 128) return 1;
+    if (T_bucket == 256) return 2;
+    return -1;
+}
+
+inline constexpr bool muse_glimmer_prefill_graph_eligible(
+    int prefill_fast_mode, bool use_cuda_graph, bool profile_stages,
+    int T, int start_pos, int slot_id, int max_slots, int max_batch_tokens,
+    int tp_size, bool pp_enabled, bool df2_loaded, bool kvqsa_loaded, bool kv_int2,
+    bool use_nvfp4_tc_prefill, bool use_nvfp4_tc_attn, bool vision_overlaps,
+    int head_dim) {
+    return prefill_fast_mode >= 3 && use_cuda_graph && !profile_stages &&
+           muse_glimmer_prefill_graph_bucket(T, max_batch_tokens) > 0 &&
+           start_pos >= 0 && slot_id >= 0 && slot_id < max_slots &&
+           tp_size == 1 && !pp_enabled && !df2_loaded && !kvqsa_loaded && !kv_int2 &&
+           use_nvfp4_tc_prefill && use_nvfp4_tc_attn && !vision_overlaps &&
+           head_dim == 128;
 }
 
 inline constexpr int muse_glimmer_df2_resolve_override_kv_cap(

@@ -49275,7 +49275,8 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1x"), 0);
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1"), 1);
         EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(" 2 "), 2);
-        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("3"), 3);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 3);
 
         // Adaptive prefill coalesce parser & probe calculation
         EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(nullptr));
@@ -49292,8 +49293,67 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 0), 256);
         EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 1), 256);
         EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 2), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 3), 64);
         EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(128, 2), 64);
         EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(32, 2), 32);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 0), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 2), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(256, 3), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(128, 3), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_mlp_min_t_effective(32, 3), 32);
+
+        // Phase 2: inline norm->nvfp4_swiz eligibility & bucketed short-prefill CUDA graph helpers
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(0, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(2, 6656));
+        EXPECT_TRUE(ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 6640)); // not 64-aligned
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_fused_norm_swiz_eligible(3, 8256)); // D>>3 > 1024
+
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(16, 1024), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(17, 1024), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(64, 1024), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(65, 1024), 128);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(128, 1024), 128);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(129, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(186, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(256, 1024), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(257, 1024), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket(186, 128), 0);
+
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(64), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(128), 1);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(256), 2);
+        EXPECT_EQ(ink::muse_glimmer_prefill_graph_bucket_idx(0), -1);
+
+        auto base_ok = [&]() {
+            return ink::muse_glimmer_prefill_graph_eligible(
+                3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128);
+        };
+        EXPECT_TRUE(base_ok());
+        // Prefix-cache continuation (start_pos > 0) is supported via d_pos
+        EXPECT_TRUE(ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 64, 128, 0, 4, 1024, 1, false, false, false, false, true, true, false, 128));
+        // Negative guards
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            2, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, false, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, true, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 2, false, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, true, false, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, true, false, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, true, false, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, true, true, true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, true, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_prefill_graph_eligible(
+            3, true, false, 186, 0, 0, 1, 1024, 1, false, false, false, false, true, true, false, 64));
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
