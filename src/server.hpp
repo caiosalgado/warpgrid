@@ -69,6 +69,25 @@ inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, in
 }
 
 template <typename M>
+inline bool try_forward_prefill_sample_solo_compat(
+    M& model, const int32_t* toks, int len, int pos,
+    float temp, float top_p, int top_k, float min_p,
+    std::mt19937& rng, int slot, int32_t& out_tok) {
+    if constexpr (requires(M& m, const int32_t* t, int l, int p,
+                           float te, float tp, int tk, float mp,
+                           std::mt19937& g, int s, int32_t& o) {
+        { m.supports_solo_prefill_gpu_sample() } -> std::convertible_to<bool>;
+        { m.forward_prefill_sample_solo(t, l, p, te, tp, tk, mp, g, s, o) } -> std::convertible_to<bool>;
+    }) {
+        if (model.supports_solo_prefill_gpu_sample()) {
+            return model.forward_prefill_sample_solo(
+                toks, len, pos, temp, top_p, top_k, min_p, rng, slot, out_tok);
+        }
+    }
+    return false;
+}
+
+template <typename M>
 inline bool batch_prefill_enabled_compat(const M& model) {
     if constexpr (requires(const M& m) {
         { m.batch_prefill_enabled() } -> std::convertible_to<bool>;
@@ -1801,6 +1820,22 @@ class OpenAIServer : public HttpServerBase {
                     used_tail_sample = try_forward_and_sample_tail_compat(
                         model_, r->prompt_ids.data() + p, n, p,
                         r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id, first_tok);
+                    if (!used_tail_sample &&
+                        !r->grammar_active() &&
+                        !r->penalty_tracker.active() &&
+                        !r->dry_tracker.is_armed() &&
+                        r->think_tracker.end_message_bias() == 0.0f &&
+                        model_.cfg.final_logit_softcapping == 0.0f) {
+                        bool vocab_unpadded = true;
+                        if constexpr (requires { model_.cfg.vocab_size; model_.cfg.unpadded_vocab_size; }) {
+                            vocab_unpadded = (model_.cfg.unpadded_vocab_size == model_.cfg.vocab_size);
+                        }
+                        if (vocab_unpadded) {
+                            used_tail_sample = try_forward_prefill_sample_solo_compat(
+                                model_, r->prompt_ids.data() + p, n, p,
+                                r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id, first_tok);
+                        }
+                    }
                 }
                 if (!used_tail_sample) {
                     if (last && (r->temperature > 0.0f || r->grammar_constraining() || r->needs_host_logits())) {

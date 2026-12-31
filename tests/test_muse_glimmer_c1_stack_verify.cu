@@ -3878,6 +3878,178 @@ void test_long_prefill_l6_stack(cudaStream_t st, std::mt19937& rng) {
     }
 }
 
+void test_wave5_l1_sc4_and_solo_gpu_sample(cudaStream_t st, std::mt19937& rng) {
+    // 1. L1 4-byte coalesced out_sc_swiz exactness + __ldcs loads on BOTH D=6656 (bdim=416)
+    //    and D=576 (n_blk=36, bdim=64, exercising inactive tail lanes 36..63 for ITS safety).
+    for (int D : {6656, 576}) {
+        const int T = 186, M_pad = 192, M_s_pad = 256;
+        const size_t fp4_bytes = (size_t)M_pad * (size_t)(D >> 1);
+        const size_t fp4_alloc = (size_t)M_s_pad * (size_t)(D >> 1);
+        const size_t sc_bytes = (size_t)M_s_pad * (size_t)(D >> 4);
+
+        auto h_x = rand_bf16((size_t)M_pad * D, rng, 0.5f);
+        auto h_sub = rand_bf16((size_t)M_pad * D, rng, 0.5f);
+        auto h_res = rand_bf16((size_t)M_pad * D, rng, 0.5f);
+        auto h_pw = rand_bf16(D, rng, 0.25f);
+        auto h_nw = rand_bf16(D, rng, 0.25f);
+
+        auto* dx = dev_alloc_copy(h_x);
+        auto* dsub = dev_alloc_copy(h_sub);
+        auto* dres0 = dev_alloc_copy(h_res);
+        auto* dres1 = dev_alloc_copy(h_res);
+        auto* dpw = dev_alloc_copy(h_pw);
+        auto* dnw = dev_alloc_copy(h_nw);
+        int32_t* d_real_M = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_real_M, sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpyAsync(d_real_M, &T, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        uint8_t *df0 = nullptr, *ds0 = nullptr, *df1 = nullptr, *ds1 = nullptr;
+        __nv_bfloat16 *dn0 = nullptr, *dn1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&df0, fp4_alloc));
+        CHECK_CUDA(cudaMalloc(&ds0, sc_bytes));
+        CHECK_CUDA(cudaMalloc(&df1, fp4_alloc));
+        CHECK_CUDA(cudaMalloc(&ds1, sc_bytes));
+        CHECK_CUDA(cudaMalloc(&dn0, (size_t)M_pad * D * 2));
+        CHECK_CUDA(cudaMalloc(&dn1, (size_t)M_pad * D * 2));
+
+        // 1a. rmsnorm inline quant: 4-byte coalesced out_sc_swiz vs legacy bdim=832 reference
+        CHECK_CUDA(cudaMemsetAsync(df0, 0xCC, fp4_alloc, st));
+        CHECK_CUDA(cudaMemsetAsync(ds0, 0x33, sc_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(df1, 0xCC, fp4_alloc, st));
+        CHECK_CUDA(cudaMemsetAsync(ds1, 0x33, sc_bytes, st));
+        ink::launch_mg_rmsnorm(dx, dnw, dn0, M_pad, D, 1e-5f, true, st, nullptr, df0, ds0, M_pad, M_s_pad, d_real_M, false);
+        ink::launch_mg_rmsnorm(dx, dnw, dn1, M_pad, D, 1e-5f, true, st, nullptr, df1, ds1, M_pad, M_s_pad, d_real_M, true);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        std::vector<uint8_t> hf0(fp4_alloc), hf1(fp4_alloc), hs0(sc_bytes), hs1(sc_bytes);
+        CHECK_CUDA(cudaMemcpy(hf0.data(), df0, fp4_alloc, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hf1.data(), df1, fp4_alloc, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hs0.data(), ds0, sc_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hs1.data(), ds1, sc_bytes, cudaMemcpyDeviceToHost));
+        const auto dq0 = dequant_nvfp4_swiz_host(hf0, hs0, T, D);
+        const auto dq1 = dequant_nvfp4_swiz_host(hf1, hs1, T, D);
+        REQUIRE(f32_cosine_sim(dq0, dq1) > 0.99999);
+        // Padding rows [T..M_s_pad-1] must be exactly zeroed in out_sc_swiz
+        const int K_s = D >> 4;
+        for (int r = T; r < M_s_pad; ++r) {
+            for (int blk = 0; blk < K_s; ++blk) {
+                REQUIRE(hs1[ink::muse_glimmer_nvfp4_swizzle_idx_host(r, blk, K_s)] == 0u);
+            }
+        }
+        for (size_t i = fp4_bytes; i < fp4_alloc; ++i) REQUIRE(hf1[i] == 0xCCu);
+
+        // 1b. post_norm_res_pre_norm inline quant (__ldcs sub_out + 4-byte coalesced out_sc_swiz)
+        CHECK_CUDA(cudaMemsetAsync(df0, 0xAA, fp4_alloc, st));
+        CHECK_CUDA(cudaMemsetAsync(ds0, 0x55, sc_bytes, st));
+        CHECK_CUDA(cudaMemsetAsync(df1, 0xAA, fp4_alloc, st));
+        CHECK_CUDA(cudaMemsetAsync(ds1, 0x55, sc_bytes, st));
+        ink::launch_mg_post_norm_res_pre_norm(
+            dsub, dpw, dres0, dnw, dn0, M_pad, D, 1e-8f, 1e-5f, true, st,
+            nullptr, nullptr, true, df0, ds0, M_pad, M_s_pad, d_real_M, false, false);
+        ink::launch_mg_post_norm_res_pre_norm(
+            dsub, dpw, dres1, dnw, dn1, M_pad, D, 1e-8f, 1e-5f, true, st,
+            nullptr, nullptr, true, df1, ds1, M_pad, M_s_pad, d_real_M, false, true);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        CHECK_CUDA(cudaMemcpy(hf0.data(), df0, fp4_alloc, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hf1.data(), df1, fp4_alloc, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hs0.data(), ds0, sc_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hs1.data(), ds1, sc_bytes, cudaMemcpyDeviceToHost));
+        const auto pdq0 = dequant_nvfp4_swiz_host(hf0, hs0, T, D);
+        const auto pdq1 = dequant_nvfp4_swiz_host(hf1, hs1, T, D);
+        REQUIRE(f32_cosine_sim(pdq0, pdq1) > 0.99999);
+        for (int r = T; r < M_s_pad; ++r) {
+            for (int blk = 0; blk < K_s; ++blk) {
+                REQUIRE(hs1[ink::muse_glimmer_nvfp4_swizzle_idx_host(r, blk, K_s)] == 0u);
+            }
+        }
+        for (size_t i = fp4_bytes; i < fp4_alloc; ++i) REQUIRE(hf1[i] == 0xAAu);
+
+        cudaFree(dx); cudaFree(dsub); cudaFree(dres0); cudaFree(dres1); cudaFree(dpw); cudaFree(dnw);
+        cudaFree(d_real_M); cudaFree(df0); cudaFree(ds0); cudaFree(df1); cudaFree(ds1); cudaFree(dn0); cudaFree(dn1);
+    }
+
+    // 2. Solo prefill GPU sampling parity: launch_mg_sample_f32_batch B=1, V=202048 vs CPU sample_token
+    {
+        const int V = 202048;
+        std::vector<float> h_logits((size_t)V);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (int i = 0; i < V; ++i) {
+            h_logits[(size_t)i] = 20.0f * std::tanh(nd(rng) / 20.0f);
+        }
+        // Inject realistic peaked top candidates (similar to post-prefill language model logits)
+        for (int k = 0; k < 80; ++k) {
+            const int idx = (k * 2503 + 17) % V;
+            h_logits[(size_t)idx] = 18.5f - 0.13f * (float)k;
+        }
+        float* d_logits = dev_alloc_copy(h_logits);
+        ink::MgSampleRowParams* d_params = nullptr;
+        int32_t* d_out = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_params, sizeof(ink::MgSampleRowParams)));
+        CHECK_CUDA(cudaMalloc(&d_out, sizeof(int32_t)));
+
+        struct Case { float temp; float top_p; int top_k; float min_p; };
+        const Case cases[] = {
+            {1.0f, 0.95f, 64, 0.0f},
+            {0.7f, 0.90f, 40, 0.05f},
+            {0.8f, 0.95f, 0,  0.0f},
+        };
+        int matches = 0;
+        for (const auto& c : cases) {
+            for (uint32_t seed : {42u, 1337u, 20261231u, 99991u}) {
+                std::mt19937 rng_cpu(seed);
+                std::mt19937 rng_gpu(seed);
+                const int32_t cpu_tok = ink::sample_token(
+                    h_logits.data(), V, c.temp, c.top_p, rng_cpu, 0.0f, -1, 0.0f, c.top_k, c.min_p);
+
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                ink::MgSampleRowParams rp{};
+                rp.temp = c.temp;
+                rp.top_p = c.top_p;
+                rp.min_p = c.min_p;
+                rp.top_k = c.top_k;
+                rp.bias_tok = -1;
+                rp.bias_val = 0.0f;
+                rp.dry_offset = 0;
+                rp.dry_count = 0;
+                rp.uniform_u = udist(rng_gpu);
+                CHECK_CUDA(cudaMemcpyAsync(d_params, &rp, sizeof(rp), cudaMemcpyHostToDevice, st));
+                ink::launch_mg_sample_f32_batch(
+                    d_logits, 1, V, d_params, nullptr, nullptr, d_out, st, true, nullptr);
+                int32_t gpu_tok = -1;
+                CHECK_CUDA(cudaMemcpyAsync(&gpu_tok, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                REQUIRE(gpu_tok >= 0);
+                REQUIRE(gpu_tok == cpu_tok);
+                ++matches;
+            }
+        }
+        // Also verify preserve_cpu_order sentinel (top_p=1.0, top_k=0 -> returns -1 for host fallback)
+        {
+            ink::MgSampleRowParams rp{};
+            rp.temp = 0.8f;
+            rp.top_p = 1.0f;
+            rp.min_p = 0.0f;
+            rp.top_k = 0;
+            rp.bias_tok = -1;
+            rp.uniform_u = 0.5;
+            CHECK_CUDA(cudaMemcpyAsync(d_params, &rp, sizeof(rp), cudaMemcpyHostToDevice, st));
+            ink::launch_mg_sample_f32_batch(
+                d_logits, 1, V, d_params, nullptr, nullptr, d_out, st, true, nullptr);
+            int32_t gpu_tok = 999;
+            CHECK_CUDA(cudaMemcpyAsync(&gpu_tok, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            REQUIRE(gpu_tok == -1);
+        }
+
+        cudaFree(d_logits);
+        cudaFree(d_params);
+        cudaFree(d_out);
+        printf("[PASS] Wave 5: L1 4-byte out_sc_swiz + __ldcs (D=6656 & D=576) + B=1 solo GPU prefill sampler (%d/%d exact CPU parity)\n",
+               matches, matches);
+    }
+}
+
 int main() {
     cudaStream_t st = nullptr;
     CHECK_CUDA(cudaStreamCreate(&st));
@@ -3899,8 +4071,9 @@ int main() {
     test_long_prefill_l1235_stack(st, rng);
     test_long_prefill_l4_attn_stack(st, rng);
     test_long_prefill_l6_stack(st, rng);
+    test_wave5_l1_sc4_and_solo_gpu_sample(st, rng);
 
     CHECK_CUDA(cudaStreamDestroy(st));
-    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 + PREFILL_FAST + L1235 + L4 + L6 CUDA VERIFY TESTS PASSED!\n");
+    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 + PREFILL_FAST + L1235 + L4 + L6 + WAVE5 CUDA VERIFY TESTS PASSED!\n");
     return 0;
 }

@@ -50039,6 +50039,158 @@ int main(int argc, char** argv) {
             EXPECT_EQ(ink::muse_glimmer_fused_pair_alpha_ref(std::nanf(""), 3.0e-4f), 3.0e-4f);
         }
     });
+    run_test("muse_glimmer_long_prefill_wave5_helpers", []() {
+        // 1. Wave 5 env parsing & defaults: LT_AUTOTUNE=0/1/2, GPU_SAMPLE=0/1, CPU_TOPK64 auto-ON at PF>=5
+        {
+            const auto off0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(off0.lt_autotune_level, 0);
+            EXPECT_TRUE(!off0.lt_autotune);
+            EXPECT_TRUE(!off0.prefill_gpu_sample);
+            EXPECT_TRUE(!off0.prefill_cpu_topk64);
+            EXPECT_TRUE(!off0.any_enabled());
+
+            const auto pf4 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf4.lt_autotune_level, 0);
+            EXPECT_TRUE(!pf4.lt_autotune);
+            EXPECT_TRUE(!pf4.prefill_gpu_sample);
+            EXPECT_TRUE(!pf4.prefill_cpu_topk64);
+
+            const auto pf5 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5.lt_autotune_level, 2);
+            EXPECT_TRUE(pf5.lt_autotune);
+            EXPECT_TRUE(pf5.prefill_gpu_sample);
+            EXPECT_TRUE(pf5.prefill_cpu_topk64);
+
+            // Explicit overrides at PF=5
+            const auto pf5_lt0 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "0", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5_lt0.lt_autotune_level, 0);
+            EXPECT_TRUE(!pf5_lt0.lt_autotune);
+
+            const auto pf5_lt1 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "1", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(pf5_lt1.lt_autotune_level, 1);
+            EXPECT_TRUE(pf5_lt1.lt_autotune);
+
+            const auto pf5_no_gpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, "0", nullptr);
+            EXPECT_TRUE(!pf5_no_gpu.prefill_gpu_sample);
+            EXPECT_TRUE(pf5_no_gpu.prefill_cpu_topk64);
+
+            const auto pf5_no_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "0");
+            EXPECT_TRUE(pf5_no_cpu.prefill_gpu_sample);
+            EXPECT_TRUE(!pf5_no_cpu.prefill_cpu_topk64);
+
+            // Standalone opt-ins at PF=0
+            const auto solo_lt1 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "1", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt1.lt_autotune_level, 1);
+            EXPECT_TRUE(solo_lt1.lt_autotune && solo_lt1.any_enabled());
+
+            const auto solo_lt2 = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "2", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt2.lt_autotune_level, 2);
+            EXPECT_TRUE(solo_lt2.lt_autotune && solo_lt2.any_enabled());
+
+            const auto solo_lt_hi = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                "7", nullptr, nullptr, nullptr, nullptr, nullptr);
+            EXPECT_EQ(solo_lt_hi.lt_autotune_level, 2);
+
+            const auto solo_gpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, "1", nullptr);
+            EXPECT_TRUE(solo_gpu.prefill_gpu_sample && !solo_gpu.prefill_cpu_topk64 && solo_gpu.any_enabled());
+
+            const auto solo_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+            EXPECT_TRUE(!solo_cpu.prefill_gpu_sample && solo_cpu.prefill_cpu_topk64 && solo_cpu.any_enabled());
+
+            const auto bad_cpu = ink::muse_glimmer_long_prefill_opts_from_strings(
+                5, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, "2");
+            EXPECT_TRUE(!bad_cpu.prefill_cpu_topk64);
+        }
+
+        // 2. Solo prefill GPU sample eligibility guards + server SFINAE compat trait
+        {
+            const int V = 202048;
+            EXPECT_TRUE(ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 8, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(false, 1, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 2, false, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, true, 1, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 0, V, V, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, 0, 0, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V - 1, 0.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 20.0f, true));
+            EXPECT_TRUE(!ink::muse_glimmer_solo_prefill_gpu_sample_eligible(true, 1, false, 1, V, V, 0.0f, false));
+
+            struct PlainModel {};
+            struct SoloGpuSampleModel {
+                bool enabled = false;
+                int calls = 0;
+                bool supports_solo_prefill_gpu_sample() const { return enabled; }
+                bool forward_prefill_sample_solo(
+                    const int32_t*, int, int, float, float, int, float,
+                    std::mt19937&, int, int32_t& out_tok) {
+                    ++calls;
+                    out_tok = 777;
+                    return true;
+                }
+            };
+            PlainModel pm;
+            SoloGpuSampleModel sm;
+            std::mt19937 rng(123u);
+            const int32_t tok_in[2] = {1, 2};
+            int32_t out_tok = -1;
+            EXPECT_TRUE(!ink::try_forward_prefill_sample_solo_compat(
+                pm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(out_tok, -1);
+            EXPECT_TRUE(!ink::try_forward_prefill_sample_solo_compat(
+                sm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(sm.calls, 0);
+            sm.enabled = true;
+            EXPECT_TRUE(ink::try_forward_prefill_sample_solo_compat(
+                sm, tok_in, 2, 0, 1.0f, 0.95f, 64, 0.0f, rng, 0, out_tok));
+            EXPECT_EQ(sm.calls, 1);
+            EXPECT_EQ(out_tok, 777);
+        }
+
+        // 3. L1 4-byte coalesced out_sc_swiz alignment & contiguous bytes for all (r, 4*tk + 0..3)
+        {
+            for (int D : {6656, 576}) {
+                const int K_s = D >> 4;
+                EXPECT_EQ(K_s & 3, 0);
+                const int n_tk = K_s >> 2;
+                for (int r = 0; r < 256; ++r) {
+                    for (int tk = 0; tk < n_tk; ++tk) {
+                        const size_t base = ink::muse_glimmer_nvfp4_swizzle_idx_host(r, 4 * tk + 0, K_s);
+                        EXPECT_EQ(base & 3u, 0u);
+                        for (int j = 1; j < 4; ++j) {
+                            EXPECT_EQ(
+                                ink::muse_glimmer_nvfp4_swizzle_idx_host(r, 4 * tk + j, K_s),
+                                base + static_cast<size_t>(j));
+                        }
+                    }
+                }
+            }
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

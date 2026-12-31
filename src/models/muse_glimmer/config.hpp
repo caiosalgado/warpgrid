@@ -977,15 +977,19 @@ struct MuseGlimmerLongPrefillOpts {
     bool last_layer_m1 = false;            // L5: WARPGRID_MG_PREFILL_LAST_LAYER_M1 (0/1; auto-ON if PF>=4 unless explicit 0)
     bool prefill_attn_fused_quant = false; // L4a: WARPGRID_MG_PREFILL_ATTN_FUSED_QUANT (0/1; auto-ON only if PF>=5 unless explicit 0)
     int prefill_fa2_v2_mode = 0;           // L4b: WARPGRID_MG_PREFILL_FA2_V2 (0=OFF, 1=staggered BQ64/BK64 XOR-swizzled; auto-1 only if PF>=5 unless explicit 0)
-    bool lt_autotune = false;              // L6a: WARPGRID_MG_PREFILL_LT_AUTOTUNE (0/1; auto-ON only if PF>=5 unless explicit 0)
+    int lt_autotune_level = 0;             // L6a: WARPGRID_MG_PREFILL_LT_AUTOTUNE (0=OFF, 1=heuristics, 2=expanded CTA_SWIZZLING+SPLITK+AlgoGetIds; auto-2 if PF>=5 unless explicit override)
+    bool lt_autotune = false;              // lt_autotune_level > 0
     bool qkvg_zero_copy_g = false;         // L6b: WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G (0/1; auto-ON only if PF>=5 unless explicit 0)
     bool fused_gate_up = false;            // L6c: WARPGRID_MG_PREFILL_FUSED_GATE_UP (0/1; auto-ON only if PF>=5 unless explicit 0)
     bool qkvg_inplace_q = false;           // L6d: WARPGRID_MG_PREFILL_QKVG_INPLACE_Q (0/1; auto-ON if PF>=5 && qkvg_zero_copy_g unless explicit 0)
+    bool prefill_gpu_sample = false;       // W5a: WARPGRID_MG_PREFILL_GPU_SAMPLE (0/1; auto-ON if PF>=5 unless explicit 0)
+    bool prefill_cpu_topk64 = false;       // W5a: WARPGRID_MG_PREFILL_CPU_TOPK64 (0/1; auto-ON if PF>=5 unless explicit 0)
 
     constexpr bool any_enabled() const {
         return swiz_fast || mlp_slice > 0 || fused_qkvg || last_layer_m1 ||
                prefill_attn_fused_quant || prefill_fa2_v2_mode > 0 ||
-               lt_autotune || qkvg_zero_copy_g || fused_gate_up || qkvg_inplace_q;
+               lt_autotune || qkvg_zero_copy_g || fused_gate_up || qkvg_inplace_q ||
+               prefill_gpu_sample || prefill_cpu_topk64;
     }
 };
 
@@ -1000,7 +1004,9 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     int lt_autotune_raw = -1,
     int qkvg_zero_copy_g_raw = -1,
     int fused_gate_up_raw = -1,
-    int qkvg_inplace_q_raw = -1) {
+    int qkvg_inplace_q_raw = -1,
+    int prefill_gpu_sample_raw = -1,
+    int prefill_cpu_topk64_raw = -1) {
     MuseGlimmerLongPrefillOpts o{};
     const bool pf4 = (prefill_fast_mode >= 4);
     const bool pf5 = (prefill_fast_mode >= 5);
@@ -1012,10 +1018,14 @@ inline constexpr MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_resol
     o.prefill_attn_fused_quant = (attn_fused_quant_raw >= 0) ? (attn_fused_quant_raw > 0) : pf5;
     const int fa2_v = (fa2_v2_raw >= 0) ? fa2_v2_raw : (pf5 ? 1 : 0);
     o.prefill_fa2_v2_mode = (fa2_v > 0) ? 1 : 0;
-    o.lt_autotune = (lt_autotune_raw >= 0) ? (lt_autotune_raw > 0) : pf5;
+    const int lt_lvl = (lt_autotune_raw >= 0) ? ((lt_autotune_raw >= 2) ? 2 : lt_autotune_raw) : (pf5 ? 2 : 0);
+    o.lt_autotune_level = lt_lvl;
+    o.lt_autotune = (lt_lvl > 0);
     o.qkvg_zero_copy_g = (qkvg_zero_copy_g_raw >= 0) ? (qkvg_zero_copy_g_raw > 0) : pf5;
     o.fused_gate_up = (fused_gate_up_raw >= 0) ? (fused_gate_up_raw > 0) : pf5;
     o.qkvg_inplace_q = (qkvg_inplace_q_raw >= 0) ? (qkvg_inplace_q_raw > 0) : (pf5 && o.qkvg_zero_copy_g);
+    o.prefill_gpu_sample = (prefill_gpu_sample_raw >= 0) ? (prefill_gpu_sample_raw > 0) : pf5;
+    o.prefill_cpu_topk64 = (prefill_cpu_topk64_raw >= 0) ? (prefill_cpu_topk64_raw > 0) : pf5;
     return o;
 }
 
@@ -1030,7 +1040,13 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
     const char* lt_autotune_env = nullptr,
     const char* qkvg_zero_copy_g_env = nullptr,
     const char* fused_gate_up_env = nullptr,
-    const char* qkvg_inplace_q_env = nullptr) {
+    const char* qkvg_inplace_q_env = nullptr,
+    const char* prefill_gpu_sample_env = nullptr,
+    const char* prefill_cpu_topk64_env = nullptr) {
+    const int cpu_topk64_raw =
+        (prefill_cpu_topk64_env && prefill_cpu_topk64_env[0] != '\0')
+            ? ((std::strcmp(prefill_cpu_topk64_env, "1") == 0) ? 1 : 0)
+            : -1;
     return muse_glimmer_long_prefill_opts_resolve(
         prefill_fast_mode,
         muse_glimmer_parse_opt_int_str(swiz_fast_env),
@@ -1042,7 +1058,9 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_strings(
         muse_glimmer_parse_opt_int_str(lt_autotune_env),
         muse_glimmer_parse_opt_int_str(qkvg_zero_copy_g_env),
         muse_glimmer_parse_opt_int_str(fused_gate_up_env),
-        muse_glimmer_parse_opt_int_str(qkvg_inplace_q_env));
+        muse_glimmer_parse_opt_int_str(qkvg_inplace_q_env),
+        muse_glimmer_parse_opt_int_str(prefill_gpu_sample_env),
+        cpu_topk64_raw);
 }
 
 inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int prefill_fast_mode) {
@@ -1057,7 +1075,28 @@ inline MuseGlimmerLongPrefillOpts muse_glimmer_long_prefill_opts_from_env(int pr
         std::getenv("WARPGRID_MG_PREFILL_LT_AUTOTUNE"),
         std::getenv("WARPGRID_MG_PREFILL_QKVG_ZERO_COPY_G"),
         std::getenv("WARPGRID_MG_PREFILL_FUSED_GATE_UP"),
-        std::getenv("WARPGRID_MG_PREFILL_QKVG_INPLACE_Q"));
+        std::getenv("WARPGRID_MG_PREFILL_QKVG_INPLACE_Q"),
+        std::getenv("WARPGRID_MG_PREFILL_GPU_SAMPLE"),
+        std::getenv("WARPGRID_MG_PREFILL_CPU_TOPK64"));
+}
+
+inline constexpr bool muse_glimmer_solo_prefill_gpu_sample_eligible(
+    bool prefill_gpu_sample_opt,
+    int tp_size,
+    bool pp_enabled,
+    int max_slots,
+    int vocab_size,
+    int unpadded_vocab_size,
+    float host_softcap,
+    bool has_buffers) {
+    return prefill_gpu_sample_opt &&
+           tp_size == 1 &&
+           !pp_enabled &&
+           max_slots >= 1 &&
+           vocab_size > 0 &&
+           unpadded_vocab_size == vocab_size &&
+           host_softcap == 0.0f &&
+           has_buffers;
 }
 
 inline constexpr bool muse_glimmer_lt_autotune_eligible(

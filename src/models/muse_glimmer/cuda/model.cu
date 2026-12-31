@@ -619,9 +619,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     use_df2_fast_commit = muse_glimmer_parse_df2_fast_commit(
         std::getenv("WARPGRID_MG_DF2_FAST_COMMIT"));
     t1_exact = muse_glimmer_t1_exact_from_env();
-    prefill_cpu_topk64_ = mg_cpu_topk64_enabled(std::getenv("WARPGRID_MG_PREFILL_CPU_TOPK64"));
     prefill_fast_mode = muse_glimmer_parse_prefill_fast_mode(std::getenv("WARPGRID_MG_PREFILL_FAST"));
     long_prefill_opts_ = muse_glimmer_long_prefill_opts_from_env(prefill_fast_mode);
+    prefill_cpu_topk64_ = long_prefill_opts_.prefill_cpu_topk64;
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
     MG_CHECK_CUBLAS(cublasCreate(&cublas));
@@ -1314,7 +1314,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 "radix_splitv=%d, prefill_ragged=%d, "
                 "verify_fast_epilogue=%d, vcap_dense_prior=%d, verify_splitk_tc=%d, "
                 "verify_argmax_par=%d, df2_fast_commit=%d, decode_lt_lm_head_min_b=%d, "
-                "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d, prefill_cpu_topk64=%d, prefill_fast=%d, "
+                "t1_attn_fast=%d, t1_gemv_fast=%d, t1_argmax_par=%d, prefill_cpu_topk64=%d, prefill_gpu_sample=%d, prefill_fast=%d, "
                 "swiz_fast=%d, mlp_slice=%d, fused_qkvg=%d, last_layer_m1=%d, attn_fused_quant=%d, fa2_v2=%d, "
                 "lt_autotune=%d, qkvg_zero_copy_g=%d, fused_gate_up=%d, qkvg_inplace_q=%d\n",
                 sm_count_, coal256_pipe_mode, use_coal256_v2 ? 1 : 0, use_coal256_v3 ? 1 : 0,
@@ -1325,12 +1325,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 verify_splitk_tc_splits,
                 use_verify_argmax_par ? 1 : 0, use_df2_fast_commit ? 1 : 0, decode_lt_lm_head_min_b,
                 t1_exact.attn_fast, t1_exact.gemv_fast, t1_exact.argmax_par ? 1 : 0,
-                prefill_cpu_topk64_ ? 1 : 0, prefill_fast_mode,
+                prefill_cpu_topk64_ ? 1 : 0, long_prefill_opts_.prefill_gpu_sample ? 1 : 0, prefill_fast_mode,
                 long_prefill_opts_.swiz_fast ? 1 : 0, long_prefill_opts_.mlp_slice,
                 long_prefill_opts_.fused_qkvg ? 1 : 0, long_prefill_opts_.last_layer_m1 ? 1 : 0,
                 long_prefill_opts_.prefill_attn_fused_quant ? 1 : 0,
                 long_prefill_opts_.prefill_fa2_v2_mode,
-                long_prefill_opts_.lt_autotune ? 1 : 0,
+                long_prefill_opts_.lt_autotune_level,
                 long_prefill_opts_.qkvg_zero_copy_g ? 1 : 0,
                 long_prefill_opts_.fused_gate_up ? 1 : 0,
                 long_prefill_opts_.qkvg_inplace_q ? 1 : 0);
@@ -2014,7 +2014,261 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
 
     if (do_autotune) {
         plan.autotuned = true;
-        if (returned > 1) {
+        struct LtCand {
+            cublasLtMatmulAlgo_t algo{};
+            int algo_id = -1;
+            int tile_id = 0;
+            int stages_id = 0;
+            int swiz = 0;
+            int splitk = 1;
+            bool is_heur0 = false;
+        };
+        constexpr size_t kMaxCands = 96;
+        std::vector<LtCand> cands;
+        cands.reserve(kMaxCands);
+
+        auto try_add_cand = [&](const cublasLtMatmulAlgo_t& cand_algo, bool is_h0) {
+            if (cands.size() >= kMaxCands) return;
+            for (const auto& existing : cands) {
+                if (std::memcmp(existing.algo.data, cand_algo.data, sizeof(cand_algo.data)) == 0) {
+                    return;
+                }
+            }
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(
+                    cublas_lt, fp4_lt_desc, plan.layoutA, plan.layoutB, plan.layoutD, plan.layoutD,
+                    &cand_algo, &chk) != CUBLAS_STATUS_SUCCESS ||
+                chk.state != CUBLAS_STATUS_SUCCESS ||
+                chk.workspaceSize > lt_workspace_bytes_) {
+                return;
+            }
+            LtCand c{};
+            c.algo = cand_algo;
+            c.is_heur0 = is_h0;
+            size_t sz = 0;
+            int32_t id32 = -1;
+            if (cublasLtMatmulAlgoConfigGetAttribute(
+                    &cand_algo, CUBLASLT_ALGO_CONFIG_ID, &id32, sizeof(id32), &sz) == CUBLAS_STATUS_SUCCESS) {
+                c.algo_id = id32;
+            }
+            uint32_t tile32 = 0u;
+            if (cublasLtMatmulAlgoConfigGetAttribute(
+                    &cand_algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile32, sizeof(tile32), &sz) == CUBLAS_STATUS_SUCCESS) {
+                c.tile_id = static_cast<int>(tile32);
+            }
+            uint32_t stg32 = 0u;
+            if (cublasLtMatmulAlgoConfigGetAttribute(
+                    &cand_algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stg32, sizeof(stg32), &sz) == CUBLAS_STATUS_SUCCESS) {
+                c.stages_id = static_cast<int>(stg32);
+            }
+            uint32_t sw32 = 0u;
+            if (cublasLtMatmulAlgoConfigGetAttribute(
+                    &cand_algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &sw32, sizeof(sw32), &sz) == CUBLAS_STATUS_SUCCESS) {
+                c.swiz = static_cast<int>(sw32);
+            }
+            int32_t sk32 = 1;
+            if (cublasLtMatmulAlgoConfigGetAttribute(
+                    &cand_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk32, sizeof(sk32), &sz) == CUBLAS_STATUS_SUCCESS &&
+                sk32 > 0) {
+                c.splitk = sk32;
+            }
+            cands.push_back(c);
+        };
+
+        // Keep all valid heuristic candidates first so they are never dropped.
+        for (int i = 0; i < returned; ++i) {
+            if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
+                heurs[i].workspaceSize <= lt_workspace_bytes_) {
+                try_add_cand(heurs[i].algo, i == 0);
+            }
+        }
+
+        size_t tier1_count = cands.size();
+        if (long_prefill_opts_.lt_autotune_level >= 2) {
+            // Tier 1 clones: CTA_SWIZZLING + SPLITK on heuristic winners.
+            const size_t n_heur = cands.size();
+            for (size_t hi = 0; hi < n_heur && cands.size() < kMaxCands; ++hi) {
+                const cublasLtMatmulAlgo_t base_algo = cands[hi].algo;
+                const int base_swiz = cands[hi].swiz;
+                size_t sz = 0;
+                uint32_t swiz_sup = 0u;
+                (void)cublasLtMatmulAlgoCapGetAttribute(
+                    &base_algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, &swiz_sup, sizeof(swiz_sup), &sz);
+                if (swiz_sup > 0u) {
+                    cublasLtMatmulAlgo_t clone = base_algo;
+                    uint32_t sw = (base_swiz == 0) ? 1u : 0u;
+                    if (cublasLtMatmulAlgoConfigSetAttribute(
+                            &clone, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &sw, sizeof(sw)) == CUBLAS_STATUS_SUCCESS) {
+                        try_add_cand(clone, false);
+                    }
+                }
+                int32_t sk_sup = 0;
+                (void)cublasLtMatmulAlgoCapGetAttribute(
+                    &base_algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, &sk_sup, sizeof(sk_sup), &sz);
+                if (sk_sup > 0 && K >= 4096) {
+                    uint32_t red_mask = 0u;
+                    (void)cublasLtMatmulAlgoCapGetAttribute(
+                        &base_algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask), &sz);
+                    // Only use FP32 workspace reduction (COMPUTE_TYPE), never BF16 INPLACE rounding.
+                    if ((red_mask & CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE) != 0u) {
+                        const uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                        for (int sk : {2, 4}) {
+                            if (cands.size() >= kMaxCands) break;
+                            cublasLtMatmulAlgo_t clone = base_algo;
+                            int32_t sk32 = sk;
+                            if (cublasLtMatmulAlgoConfigSetAttribute(
+                                    &clone, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk32, sizeof(sk32)) == CUBLAS_STATUS_SUCCESS &&
+                                cublasLtMatmulAlgoConfigSetAttribute(
+                                    &clone, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red)) == CUBLAS_STATUS_SUCCESS) {
+                                try_add_cand(clone, false);
+                                if (swiz_sup > 0u && hi < 4u) {
+                                    uint32_t sw = 1u;
+                                    if (cublasLtMatmulAlgoConfigSetAttribute(
+                                            &clone, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &sw, sizeof(sw)) == CUBLAS_STATUS_SUCCESS) {
+                                        try_add_cand(clone, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier 2: cublasLtMatmulAlgoGetIds enumeration of valid (tile, stages, custom_opt, swiz).
+            // Gate to 256-aligned M_pad buckets so odd remainder tails stay fast (Tier 1 only).
+            tier1_count = cands.size();
+            constexpr int kMaxAlgoIds = 64;
+            int algo_ids[kMaxAlgoIds]{};
+            int num_ids = 0;
+            if ((M_pad & 255) == 0 && cands.size() < kMaxCands &&
+                cublasLtMatmulAlgoGetIds(
+                    cublas_lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                    CUDA_R_4F_E2M1, CUDA_R_4F_E2M1, CUDA_R_16BF, CUDA_R_16BF,
+                    kMaxAlgoIds, algo_ids, &num_ids) == CUBLAS_STATUS_SUCCESS &&
+                num_ids > 0) {
+                struct AlgoCapInfo {
+                    cublasLtMatmulAlgo_t init_algo{};
+                    std::vector<uint32_t> tiles;
+                    std::vector<uint32_t> stages;
+                    uint32_t swiz_sup = 0u;
+                    int32_t custom_max = 0;
+                };
+                constexpr uint32_t kKeepDefault = 0xFFFFFFFFu;
+                std::vector<AlgoCapInfo> infos;
+                infos.reserve(static_cast<size_t>(num_ids));
+                for (int ai = 0; ai < num_ids; ++ai) {
+                    AlgoCapInfo info{};
+                    if (cublasLtMatmulAlgoInit(
+                            cublas_lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                            CUDA_R_4F_E2M1, CUDA_R_4F_E2M1, CUDA_R_16BF, CUDA_R_16BF,
+                            algo_ids[ai], &info.init_algo) != CUBLAS_STATUS_SUCCESS) {
+                        continue;
+                    }
+                    size_t sz = 0;
+                    if (cublasLtMatmulAlgoCapGetAttribute(
+                            &info.init_algo, CUBLASLT_ALGO_CAP_TILE_IDS, nullptr, 0, &sz) == CUBLAS_STATUS_SUCCESS &&
+                        sz >= sizeof(uint32_t)) {
+                        info.tiles.resize(sz / sizeof(uint32_t));
+                        size_t sz2 = 0;
+                        if (cublasLtMatmulAlgoCapGetAttribute(
+                                &info.init_algo, CUBLASLT_ALGO_CAP_TILE_IDS,
+                                info.tiles.data(), info.tiles.size() * sizeof(uint32_t), &sz2) != CUBLAS_STATUS_SUCCESS) {
+                            info.tiles.clear();
+                        }
+                    }
+                    if (info.tiles.empty()) info.tiles.push_back(kKeepDefault);
+
+                    sz = 0;
+                    if (cublasLtMatmulAlgoCapGetAttribute(
+                            &info.init_algo, CUBLASLT_ALGO_CAP_STAGES_IDS, nullptr, 0, &sz) == CUBLAS_STATUS_SUCCESS &&
+                        sz >= sizeof(uint32_t)) {
+                        info.stages.resize(sz / sizeof(uint32_t));
+                        size_t sz2 = 0;
+                        if (cublasLtMatmulAlgoCapGetAttribute(
+                                &info.init_algo, CUBLASLT_ALGO_CAP_STAGES_IDS,
+                                info.stages.data(), info.stages.size() * sizeof(uint32_t), &sz2) != CUBLAS_STATUS_SUCCESS) {
+                            info.stages.clear();
+                        }
+                    }
+                    if (info.stages.empty()) info.stages.push_back(kKeepDefault);
+
+                    (void)cublasLtMatmulAlgoCapGetAttribute(
+                        &info.init_algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT,
+                        &info.swiz_sup, sizeof(info.swiz_sup), &sz);
+                    (void)cublasLtMatmulAlgoCapGetAttribute(
+                        &info.init_algo, CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX,
+                        &info.custom_max, sizeof(info.custom_max), &sz);
+                    infos.push_back(std::move(info));
+                }
+
+                auto add_combo = [&](const AlgoCapInfo& info, uint32_t tile, uint32_t stg,
+                                     uint32_t custom_opt, uint32_t swiz) {
+                    if (cands.size() >= kMaxCands) return;
+                    cublasLtMatmulAlgo_t a = info.init_algo;
+                    if (tile != kKeepDefault &&
+                        cublasLtMatmulAlgoConfigSetAttribute(
+                            &a, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile)) != CUBLAS_STATUS_SUCCESS) {
+                        return;
+                    }
+                    if (stg != kKeepDefault &&
+                        cublasLtMatmulAlgoConfigSetAttribute(
+                            &a, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stg, sizeof(stg)) != CUBLAS_STATUS_SUCCESS) {
+                        return;
+                    }
+                    if (custom_opt > 0u &&
+                        cublasLtMatmulAlgoConfigSetAttribute(
+                            &a, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom_opt, sizeof(custom_opt)) != CUBLAS_STATUS_SUCCESS) {
+                        return;
+                    }
+                    if (swiz > 0u &&
+                        cublasLtMatmulAlgoConfigSetAttribute(
+                            &a, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swiz, sizeof(swiz)) != CUBLAS_STATUS_SUCCESS) {
+                        return;
+                    }
+                    try_add_cand(a, false);
+                };
+
+                // Priority Wave A: default custom_opt=0, swiz=0 across all (algo, tile, stage)
+                for (const auto& info : infos) {
+                    for (uint32_t tile : info.tiles) {
+                        for (uint32_t stg : info.stages) {
+                            if (cands.size() >= kMaxCands) break;
+                            add_combo(info, tile, stg, 0u, 0u);
+                        }
+                        if (cands.size() >= kMaxCands) break;
+                    }
+                    if (cands.size() >= kMaxCands) break;
+                }
+                // Priority Wave B: swiz=1 across all swizzle-capable (algo, tile, stage)
+                for (const auto& info : infos) {
+                    if (info.swiz_sup == 0u || cands.size() >= kMaxCands) continue;
+                    for (uint32_t tile : info.tiles) {
+                        for (uint32_t stg : info.stages) {
+                            if (cands.size() >= kMaxCands) break;
+                            add_combo(info, tile, stg, 0u, 1u);
+                        }
+                        if (cands.size() >= kMaxCands) break;
+                    }
+                }
+                // Priority Wave C: custom_opt in 1..min(custom_max, 3)
+                for (const auto& info : infos) {
+                    if (info.custom_max <= 0 || cands.size() >= kMaxCands) continue;
+                    const uint32_t cmax = std::min<uint32_t>(static_cast<uint32_t>(info.custom_max), 3u);
+                    for (uint32_t co = 1u; co <= cmax && cands.size() < kMaxCands; ++co) {
+                        for (uint32_t tile : info.tiles) {
+                            for (uint32_t stg : info.stages) {
+                                if (cands.size() >= kMaxCands) break;
+                                add_combo(info, tile, stg, co, 0u);
+                                if (info.swiz_sup > 0u) add_combo(info, tile, stg, co, 1u);
+                            }
+                            if (cands.size() >= kMaxCands) break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cands.size() > 1) {
             constexpr int kSpinupRuns = 4;
             constexpr int kWarmupRuns = 2;
             constexpr int kTuneReps = 5;
@@ -2032,36 +2286,84 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                 const float beta = 0.0f;
                 // GPU clock-spinup: 4 untimed launches of first valid candidate + stream sync
                 // so boost clocks settle before timing candidate 0 on cold shapes.
-                for (int j = 0; j < returned; ++j) {
-                    if (heurs[j].state != CUBLAS_STATUS_SUCCESS ||
-                        heurs[j].workspaceSize > lt_workspace_bytes_) {
-                        continue;
+                for (int s = 0; s < kSpinupRuns; ++s) {
+                    if (cublasLtMatmul(
+                            cublas_lt, fp4_lt_desc, &alpha,
+                            a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
+                            &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
+                            &cands[0].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                        (void)cudaGetLastError();
+                        break;
                     }
-                    for (int s = 0; s < kSpinupRuns; ++s) {
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+
+                // 2-stage tournament: if >10 candidates, Stage 1 screens all with 1 warmup + 1 timed rep
+                // (bounded by 200ms cumulative GPU time after Tier 1) and advances Top 8 (+ heur[0]) to Stage 2.
+                std::vector<size_t> finalists;
+                if (cands.size() > 10) {
+                    std::vector<std::pair<float, size_t>> s1_scores;
+                    s1_scores.reserve(cands.size());
+                    float s1_elapsed_ms = 0.0f;
+                    constexpr float kStage1BudgetMs = 200.0f;
+                    for (size_t i = 0; i < cands.size(); ++i) {
+                        if (i >= tier1_count && s1_elapsed_ms >= kStage1BudgetMs) break;
+                        bool ok = (cublasLtMatmul(
+                                       cublas_lt, fp4_lt_desc, &alpha,
+                                       a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
+                                       &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
+                                       &cands[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) == CUBLAS_STATUS_SUCCESS);
+                        if (!ok || cudaEventRecord(evs[0], stream) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
                         if (cublasLtMatmul(
                                 cublas_lt, fp4_lt_desc, &alpha,
                                 a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
                                 &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
-                                &heurs[j].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                                &cands[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS ||
+                            cudaEventRecord(evs[1], stream) != cudaSuccess) {
                             (void)cudaGetLastError();
-                            break;
+                            continue;
                         }
+                        if (cudaEventSynchronize(evs[1]) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
+                        float t0 = 0.0f;
+                        if (cudaEventElapsedTime(&t0, evs[0], evs[1]) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
+                        s1_elapsed_ms += 2.0f * t0;
+                        s1_scores.push_back({t0, i});
                     }
-                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                        (void)cudaGetLastError();
+                    std::sort(s1_scores.begin(), s1_scores.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                    constexpr size_t kTopFinalists = 8;
+                    const size_t n_take = std::min(kTopFinalists, s1_scores.size());
+                    bool has_heur0 = false;
+                    finalists.reserve(n_take + 1);
+                    for (size_t k = 0; k < n_take; ++k) {
+                        const size_t ci = s1_scores[k].second;
+                        if (cands[ci].is_heur0) has_heur0 = true;
+                        finalists.push_back(ci);
                     }
-                    break;
+                    if (!has_heur0 && !cands.empty() && cands[0].is_heur0) {
+                        finalists.push_back(0);
+                    }
+                } else {
+                    finalists.resize(cands.size());
+                    for (size_t i = 0; i < cands.size(); ++i) finalists[i] = i;
                 }
 
-                int best_idx = 0;
+                size_t best_idx = 0;
                 float best_ms = std::numeric_limits<float>::max();
                 float heur0_ms = -1.0f;
                 int tested = 0;
-                for (int i = 0; i < returned; ++i) {
-                    if (heurs[i].state != CUBLAS_STATUS_SUCCESS ||
-                        heurs[i].workspaceSize > lt_workspace_bytes_) {
-                        continue;
-                    }
+                for (size_t ci : finalists) {
                     bool ok = true;
                     // 2 warmup launches
                     for (int w = 0; w < kWarmupRuns; ++w) {
@@ -2069,7 +2371,7 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                                 cublas_lt, fp4_lt_desc, &alpha,
                                 a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
                                 &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
-                                &heurs[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
+                                &cands[ci].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS) {
                             ok = false;
                             break;
                         }
@@ -2084,7 +2386,7 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                                 cublas_lt, fp4_lt_desc, &alpha,
                                 a_ptr_opt, plan.layoutA, b_ptr_opt, plan.layoutB,
                                 &beta, d_ptr_opt, plan.layoutD, d_ptr_opt, plan.layoutD,
-                                &heurs[i].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS ||
+                                &cands[ci].algo, d_lt_workspace, lt_workspace_bytes_, stream) != CUBLAS_STATUS_SUCCESS ||
                             cudaEventRecord(evs[r + 1], stream) != cudaSuccess) {
                             ok = false;
                             break;
@@ -2107,19 +2409,22 @@ const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
                     }
                     std::sort(reps, reps + kTuneReps);
                     const float med_ms = reps[kTuneReps / 2];
-                    if (i == 0) heur0_ms = med_ms;
+                    if (cands[ci].is_heur0) heur0_ms = med_ms;
                     ++tested;
                     if (med_ms < best_ms) {
                         best_ms = med_ms;
-                        best_idx = i;
+                        best_idx = ci;
                     }
                 }
                 if (tested > 0) {
-                    plan.algo = heurs[best_idx].algo;
+                    plan.algo = cands[best_idx].algo;
                     fprintf(stderr,
-                            "[warpgrid] cuBLASLt autotune (M=%d N=%d K=%d): picked heur[%d]/%d %.3fms vs heur[0] %.3fms\n",
-                            M_pad, N, K, best_idx, returned, best_ms,
-                            (heur0_ms >= 0.0f) ? heur0_ms : best_ms);
+                            "[warpgrid] cuBLASLt autotune (M=%d N=%d K=%d): picked cand[%zu]/%zu "
+                            "(id=%d tile=%d stage=%d swiz=%d splitk=%d) %.3fms vs heur[0] %.3fms\n",
+                            M_pad, N, K, best_idx, cands.size(),
+                            cands[best_idx].algo_id, cands[best_idx].tile_id, cands[best_idx].stages_id,
+                            cands[best_idx].swiz, cands[best_idx].splitk,
+                            best_ms, (heur0_ms >= 0.0f) ? heur0_ms : best_ms);
                 }
             }
             for (int e = 0; e <= kTuneReps; ++e) {
@@ -2209,6 +2514,16 @@ void MuseGlimmerModel::prewarm_prefill_lt_plans(int T_bucket) {
     if (long_prefill_opts_.fused_qkvg && lw.qkvg_proj.sc_swiz &&
         N_qkvg <= I && cfg.head_dim == 128) {
         prewarm_w(lw.qkvg_proj);
+        if (long_prefill_opts_.last_layer_m1 && lw.k_proj.fp4 && lw.k_proj.sc_swiz &&
+            (2 * KVdim) <= I) {
+            MuseGlimmerNvfp4Weight kv_view{};
+            kv_view.fp4 = lw.k_proj.fp4;
+            kv_view.sc_swiz = lw.k_proj.sc_swiz;
+            kv_view.N = 2 * KVdim;
+            kv_view.N_pad = 2 * KVdim;
+            kv_view.K = D;
+            prewarm_w(kv_view);
+        }
     } else {
         prewarm_w(lw.q_proj);
         prewarm_w(lw.k_proj);
@@ -4439,6 +4754,121 @@ void MuseGlimmerModel::forward_logits_impl(
     }
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
     check_rdma_ok();
+}
+
+bool MuseGlimmerModel::forward_prefill_sample_solo(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temp, float top_p, int top_k, float min_p,
+    std::mt19937& rng, int slot_id, int32_t& out_tok) {
+    if (T <= 0 || !supports_solo_prefill_gpu_sample()) return false;
+    record_ngram_tokens(slot_id, start_pos, h_tokens, T);
+
+    bool ran_forward = false;
+    if (T == 1 && use_cuda_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_cuda(slot_id, start_pos, 1)) {
+        if (t1_exact.argmax_par && !pp_cfg.enabled() && h_tokens_pinned && h_positions_pinned) {
+            h_tokens_pinned[0] = h_tokens[0];
+            h_positions_pinned[0] = start_pos;
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, h_positions_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        } else {
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+        if (!decode_graphs[slot_id]) {
+            mg_capture_graph_or_eager(stream, &decode_graphs[slot_id], [&]() {
+                forward_tokens_gpu(1, start_pos, slot_id, true);
+                launch_t1_argmax_f32();
+            });
+        }
+        if (decode_graphs[slot_id]) {
+            MG_CHECK_CUDA(cudaGraphLaunch(decode_graphs[slot_id], stream));
+            ran_forward = true;
+        }
+    }
+    if (!ran_forward && try_launch_short_prefill_graph(h_tokens, T, start_pos, slot_id)) {
+        ran_forward = true;
+    }
+    if (!ran_forward) {
+        int pos = start_pos;
+        int offset = 0;
+        while (offset < T) {
+            const int n = std::min(max_batch_tokens, T - offset);
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            forward_tokens_gpu(n, pos, slot_id, false);
+            pos += n;
+            offset += n;
+        }
+    }
+
+    MgSampleRowParams rp{};
+    rp.temp = temp;
+    rp.top_p = top_p;
+    rp.min_p = min_p;
+    rp.top_k = top_k;
+    rp.bias_tok = -1;
+    rp.bias_val = 0.0f;
+    rp.dry_offset = 0;
+    rp.dry_count = 0;
+    std::uniform_real_distribution<double> udist(0.0, 1.0);
+    rp.uniform_u = mg_sample_consumes_draw(rp.temp, 0, -1, 0.0f, cfg.vocab_size) ? udist(rng) : 0.0;
+    h_sample_params_pinned[0] = rp;
+
+    MG_CHECK_CUDA(cudaMemcpyAsync(
+        d_sample_params, h_sample_params_pinned,
+        sizeof(MgSampleRowParams), cudaMemcpyHostToDevice, stream));
+    launch_mg_sample_f32_batch(
+        d_logits_f32, 1, cfg.vocab_size,
+        d_sample_params, d_dry_toks, d_dry_vals, d_out_ids, stream, true,
+        radix_splitv ? &sample_splitv_scratch_ : nullptr);
+    MG_CHECK_CUDA(cudaMemcpyAsync(
+        h_out_ids_pinned, d_out_ids, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    int32_t sampled = h_out_ids_pinned[0];
+    if (sampler_stats && rp.temp > 0.0f) {
+        ++sampled_rows;
+        ++radix_rows;
+        if (sampled < 0) ++host_fallback_rows;
+    }
+    if (sampled < 0) {
+        // Exact host replay using the same uniform_u draw (0 RNG drift, 0 extra forward).
+        const size_t logit_bytes = (size_t)cfg.vocab_size * sizeof(float);
+        const float* h_row = nullptr;
+        std::vector<float> tmp_logits;
+        if (h_logits_pinned_ != nullptr) {
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                h_logits_pinned_, d_logits_f32, logit_bytes, cudaMemcpyDeviceToHost, stream));
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+            h_row = h_logits_pinned_;
+        } else {
+            tmp_logits.resize((size_t)cfg.vocab_size);
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                tmp_logits.data(), d_logits_f32, logit_bytes, cudaMemcpyDeviceToHost, stream));
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+            h_row = tmp_logits.data();
+        }
+        auto dist = mg_try_topk64(
+            h_row, cfg.vocab_size, rp.temp, rp.top_p, rp.top_k, rp.min_p, 0.0f, nullptr);
+        if (dist.empty()) {
+            dist = build_filtered_distribution(
+                h_row, cfg.vocab_size, rp.temp, rp.top_p,
+                0.0f, rp.bias_tok, rp.bias_val, rp.top_k, rp.min_p, nullptr);
+        }
+        int32_t fallback_tok = dist.empty() ? 0 : dist.back().second;
+        double acc = 0.0;
+        for (const auto& kv : dist) {
+            acc += kv.first;
+            if (rp.uniform_u < acc) {
+                fallback_tok = kv.second;
+                break;
+            }
+        }
+        sampled = fallback_tok;
+    }
+    out_tok = sampled;
+    return true;
 }
 
 void MuseGlimmerModel::forward_batch_decode_kernels_gpu(

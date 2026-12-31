@@ -408,126 +408,80 @@ private:
             tekken_bpe_encode_piece(piece, out);
             return;
         }
+        struct BpeCand {
+            double score;
+            int32_t rank;
+            int32_t left;
+            uint32_t vl;
+            uint32_t vr;
+            bool use_score;
+            bool operator>(const BpeCand& o) const {
+                if (use_score) {
+                    if (score != o.score) return score < o.score;
+                    return left > o.left;
+                }
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        struct BpeScratch {
+            std::string bpe;
+            std::vector<std::string> syms;
+            std::vector<int32_t> prev;
+            std::vector<int32_t> next;
+            std::vector<uint32_t> ver;
+            std::vector<uint8_t> alive;
+            std::vector<BpeCand> pq;
+            std::string key;
+        };
+        thread_local BpeScratch sc;
+
         const bool spm_mode = is_spm_bpe();
-        std::string bpe;
+        sc.bpe.clear();
+        if (sc.bpe.capacity() < piece.size() * 2) sc.bpe.reserve(piece.size() * 2);
         if (spm_mode) {
-            bpe.reserve(piece.size() * 2);
             for (char ch : piece) {
-                if (ch == ' ') bpe += "\xE2\x96\x81";
-                else bpe.push_back(ch);
+                if (ch == ' ') sc.bpe += "\xE2\x96\x81";
+                else sc.bpe.push_back(ch);
             }
         } else {
-            bpe = bytes_to_bpe_str(piece);
+            for (unsigned char c : piece) sc.bpe += byte_to_u8_[c];
         }
         if (ignore_merges_ || pre_tokenizer == PreTokenizer::Llama3 ||
             (template_spec().whole_newline_vocab_lookup &&
              piece.find_first_not_of('\n') == std::string::npos)) {
-            auto whole = vocab_.find(bpe);
+            auto whole = vocab_.find(sc.bpe);
             if (whole != vocab_.end()) {
                 out.push_back(whole->second);
                 return;
             }
         }
-        // Split into UTF-8 symbols
-        std::vector<std::string> syms;
-        for (size_t i = 0; i < bpe.size(); ) {
-            unsigned char c = (unsigned char)bpe[i];
+        // Split into UTF-8 symbols, reusing thread_local symbol strings.
+        size_t n_syms = 0;
+        for (size_t i = 0; i < sc.bpe.size(); ) {
+            unsigned char c = (unsigned char)sc.bpe[i];
             size_t len = 1;
             if ((c & 0xE0) == 0xC0) len = 2;
             else if ((c & 0xF0) == 0xE0) len = 3;
             else if ((c & 0xF8) == 0xF0) len = 4;
-            if (i + len > bpe.size()) len = 1;
-            syms.push_back(bpe.substr(i, len));
+            if (i + len > sc.bpe.size()) len = 1;
+            if (n_syms < sc.syms.size()) {
+                sc.syms[n_syms].assign(sc.bpe, i, len);
+            } else {
+                sc.syms.emplace_back(sc.bpe, i, len);
+            }
+            ++n_syms;
             i += len;
         }
-        if (syms.size() == 1) {
-            auto it = vocab_.find(syms[0]);
+        if (n_syms == 0) return;
+        if (n_syms == 1) {
+            auto it = vocab_.find(sc.syms[0]);
             if (it != vocab_.end()) {
                 out.push_back(it->second);
                 return;
             }
         }
-        if (syms.size() > 1) {
-            const size_t n = syms.size();
-            std::vector<int32_t> prev(n), next(n);
-            std::vector<uint32_t> ver(n, 0u);
-            std::vector<uint8_t> alive(n, 1u);
-            for (size_t i = 0; i < n; ++i) {
-                prev[i] = (int32_t)i - 1;
-                next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
-            }
-            struct Cand {
-                double score;
-                int32_t rank;
-                int32_t left;
-                uint32_t vl;
-                uint32_t vr;
-                bool use_score;
-                bool operator>(const Cand& o) const {
-                    if (use_score) {
-                        if (score != o.score) return score < o.score;
-                        return left > o.left;
-                    }
-                    if (rank != o.rank) return rank > o.rank;
-                    return left > o.left;
-                }
-            };
-            const bool use_spm_scores = (is_sentencepiece_ && merges_.empty());
-            std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
-            auto push_pair = [&](int32_t l) {
-                if (l < 0 || !alive[l]) return;
-                int32_t r = next[l];
-                if (r < 0 || !alive[r]) return;
-                if (use_spm_scores) {
-                    std::string merged;
-                    merged.reserve(syms[l].size() + syms[r].size());
-                    merged.append(syms[l]);
-                    merged.append(syms[r]);
-                    auto it = vocab_.find(merged);
-                    if (it != vocab_.end()) {
-                        const int32_t id = it->second;
-                        const double sc = (id >= 0 && (size_t)id < spm_scores_.size())
-                            ? static_cast<double>(spm_scores_[(size_t)id])
-                            : -static_cast<double>(id);
-                        pq.push(Cand{sc, id, l, ver[l], ver[r], true});
-                    }
-                    return;
-                }
-                std::string pair;
-                pair.reserve(syms[l].size() + 1 + syms[r].size());
-                pair.append(syms[l]);
-                pair.push_back(' ');
-                pair.append(syms[r]);
-                auto it = merges_.find(pair);
-                if (it != merges_.end()) {
-                    pq.push(Cand{0.0, it->second, l, ver[l], ver[r], false});
-                }
-            };
-            for (size_t i = 0; i + 1 < n; ++i) push_pair((int32_t)i);
-            while (!pq.empty()) {
-                Cand c = pq.top();
-                pq.pop();
-                int32_t l = c.left;
-                if (!alive[l] || ver[l] != c.vl) continue;
-                int32_t r = next[l];
-                if (r < 0 || !alive[r] || ver[r] != c.vr) continue;
-                syms[l].append(syms[r]);
-                ver[l]++;
-                alive[r] = 0u;
-                int32_t nr = next[r];
-                next[l] = nr;
-                if (nr >= 0) prev[nr] = l;
-                if (prev[l] >= 0) push_pair(prev[l]);
-                if (nr >= 0) push_pair(l);
-            }
-            std::vector<std::string> compacted;
-            compacted.reserve(n);
-            for (int32_t cur = 0; cur >= 0; cur = next[cur]) {
-                if (alive[cur]) compacted.push_back(std::move(syms[cur]));
-            }
-            syms.swap(compacted);
-        }
-        for (const auto& s : syms) {
+        auto emit_sym = [&](const std::string& s) {
             auto it = vocab_.find(s);
             if (it != vocab_.end()) {
                 out.push_back(it->second);
@@ -539,6 +493,72 @@ private:
                     if (bit != vocab_.end()) out.push_back(bit->second);
                 }
             }
+        };
+        if (n_syms == 1) {
+            emit_sym(sc.syms[0]);
+            return;
+        }
+        const size_t n = n_syms;
+        sc.prev.resize(n);
+        sc.next.resize(n);
+        sc.ver.assign(n, 0u);
+        sc.alive.assign(n, 1u);
+        for (size_t i = 0; i < n; ++i) {
+            sc.prev[i] = (int32_t)i - 1;
+            sc.next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
+        }
+        const bool use_spm_scores = (is_sentencepiece_ && merges_.empty());
+        sc.pq.clear();
+        const std::greater<BpeCand> cmp{};
+        auto push_pair = [&](int32_t l) {
+            if (l < 0 || !sc.alive[l]) return;
+            int32_t r = sc.next[l];
+            if (r < 0 || !sc.alive[r]) return;
+            if (use_spm_scores) {
+                sc.key.clear();
+                sc.key.append(sc.syms[l]);
+                sc.key.append(sc.syms[r]);
+                auto it = vocab_.find(sc.key);
+                if (it != vocab_.end()) {
+                    const int32_t id = it->second;
+                    const double sc_val = (id >= 0 && (size_t)id < spm_scores_.size())
+                        ? static_cast<double>(spm_scores_[(size_t)id])
+                        : -static_cast<double>(id);
+                    sc.pq.push_back(BpeCand{sc_val, id, l, sc.ver[l], sc.ver[r], true});
+                    std::push_heap(sc.pq.begin(), sc.pq.end(), cmp);
+                }
+                return;
+            }
+            sc.key.clear();
+            sc.key.append(sc.syms[l]);
+            sc.key.push_back(' ');
+            sc.key.append(sc.syms[r]);
+            auto it = merges_.find(sc.key);
+            if (it != merges_.end()) {
+                sc.pq.push_back(BpeCand{0.0, it->second, l, sc.ver[l], sc.ver[r], false});
+                std::push_heap(sc.pq.begin(), sc.pq.end(), cmp);
+            }
+        };
+        for (size_t i = 0; i + 1 < n; ++i) push_pair((int32_t)i);
+        while (!sc.pq.empty()) {
+            std::pop_heap(sc.pq.begin(), sc.pq.end(), cmp);
+            BpeCand c = sc.pq.back();
+            sc.pq.pop_back();
+            int32_t l = c.left;
+            if (!sc.alive[l] || sc.ver[l] != c.vl) continue;
+            int32_t r = sc.next[l];
+            if (r < 0 || !sc.alive[r] || sc.ver[r] != c.vr) continue;
+            sc.syms[l].append(sc.syms[r]);
+            sc.ver[l]++;
+            sc.alive[r] = 0u;
+            int32_t nr = sc.next[r];
+            sc.next[l] = nr;
+            if (nr >= 0) sc.prev[nr] = l;
+            if (sc.prev[l] >= 0) push_pair(sc.prev[l]);
+            if (nr >= 0) push_pair(l);
+        }
+        for (int32_t cur = 0; cur >= 0; cur = sc.next[cur]) {
+            if (sc.alive[cur]) emit_sym(sc.syms[cur]);
         }
     }
 
@@ -2004,6 +2024,7 @@ public:
             return;
         }
         std::vector<std::string> pieces;
+        pieces.reserve(chunk.size() / 4);
         if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(chunk, pieces);
         else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, chunk, pieces);
         else if (policy == PreTokPolicy::Qwen4Legacy) pretokenize_qwen4(chunk, pieces);

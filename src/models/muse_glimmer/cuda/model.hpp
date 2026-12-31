@@ -452,6 +452,18 @@ public:
     bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
     }
+    bool supports_solo_prefill_gpu_sample() const {
+        return muse_glimmer_solo_prefill_gpu_sample_eligible(
+            long_prefill_opts_.prefill_gpu_sample,
+            tp_size, pp_cfg.enabled(), max_slots,
+            cfg.vocab_size, cfg.unpadded_vocab_size, cfg.final_logit_softcapping,
+            d_sample_params != nullptr && h_sample_params_pinned != nullptr &&
+                d_out_ids != nullptr && h_out_ids_pinned != nullptr && d_logits_f32 != nullptr);
+    }
+    bool forward_prefill_sample_solo(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, int top_k, float min_p,
+        std::mt19937& rng, int slot_id, int32_t& out_tok);
     bool supports_prefill_cpu_topk64() const {
         return mg_prefill_cpu_topk64_allowed(
             max_slots, tp_size, pp_cfg.enabled(),
