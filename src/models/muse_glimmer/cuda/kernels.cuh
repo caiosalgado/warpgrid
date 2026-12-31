@@ -51,7 +51,8 @@ void launch_mg_post_norm_res_pre_norm(
     bool next_centered,
     cudaStream_t stream,
     __nv_bfloat16* aux_tap_out = nullptr,
-    __half* next_norm_half_scaled = nullptr);
+    __half* next_norm_half_scaled = nullptr,
+    bool fast_reg_cache = false);
 
 void launch_mg_post_norm_res_pre_norm_splitk(
     const float* splitk_buf,
@@ -206,7 +207,8 @@ void launch_mg_qk_norm_rope_kv_write(
     float eps,
     float qk_scale_factor,
     cudaStream_t stream,
-    const float* d_inv_freq = nullptr);
+    const float* d_inv_freq = nullptr,
+    bool fast_1warp = false);
 
 void launch_mg_qk_norm_rope_kv_write_batch(
     __nv_bfloat16* q,
@@ -251,7 +253,8 @@ void launch_mg_attn_gated(
     int sliding_window,
     cudaStream_t stream,
     const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr,
-    int t1_attn_fast = 0);
+    int t1_attn_fast = 0,
+    bool prefill_fast = false);
 
 void launch_mg_attn_gated_verify_splitk_tc(
     const __nv_bfloat16* q,

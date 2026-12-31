@@ -49266,6 +49266,35 @@ int main(int argc, char** argv) {
         expect_fallback(logits.data(), V, 1.f, 1.f, 0.f, 64, 0.f, false, false, false, false, true);
         logits.back() = saved;
     });
+    run_test("muse_glimmer_prefill_fast_and_adaptive_coalesce_helpers", []() {
+        // Default OFF & strict integer parsing for WARPGRID_MG_PREFILL_FAST
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(nullptr), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(""), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("0"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("-1"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1x"), 0);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("1"), 1);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode(" 2 "), 2);
+        EXPECT_EQ(ink::muse_glimmer_parse_prefill_fast_mode("9"), 2);
+
+        // Adaptive prefill coalesce parser & probe calculation
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(nullptr));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive(""));
+        EXPECT_TRUE(!ink::muse_glimmer_parse_prefill_coalesce_adaptive("0"));
+        EXPECT_TRUE(ink::muse_glimmer_parse_prefill_coalesce_adaptive("1"));
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(0, false), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(0, true), 0);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(8000, false), 8000);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(8000, true), 150);
+        EXPECT_EQ(ink::muse_glimmer_prefill_coalesce_probe_us(100, true), 100);
+
+        // Effective attention NVFP4 min_t threshold
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 0), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 1), 256);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(256, 2), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(128, 2), 64);
+        EXPECT_EQ(ink::muse_glimmer_prefill_attn_min_t_effective(32, 2), 32);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

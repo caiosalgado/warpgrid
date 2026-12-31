@@ -916,6 +916,34 @@ inline bool muse_glimmer_parse_df2_fast_commit(const char* env_val) {
     return muse_glimmer_parse_env_flag(env_val, false);
 }
 
+inline int muse_glimmer_parse_prefill_fast_mode(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return 0;
+    const char* p = env_val;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0') return 0;
+    char* endp = nullptr;
+    const long v = std::strtol(p, &endp, 10);
+    if (endp == p) return 0;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0' || v <= 0) return 0;
+    return (v >= 2) ? 2 : 1;
+}
+
+inline bool muse_glimmer_parse_prefill_coalesce_adaptive(const char* env_val) {
+    return muse_glimmer_parse_env_flag(env_val, false);
+}
+
+inline constexpr int muse_glimmer_prefill_coalesce_probe_us(int coalesce_us, bool adaptive) {
+    if (coalesce_us <= 0) return 0;
+    if (!adaptive) return coalesce_us;
+    return (coalesce_us < 150) ? coalesce_us : 150;
+}
+
+inline constexpr int muse_glimmer_prefill_attn_min_t_effective(int base_min_t, int prefill_fast_mode) {
+    if (prefill_fast_mode >= 2 && base_min_t > 64) return 64;
+    return base_min_t;
+}
+
 inline constexpr int muse_glimmer_df2_resolve_override_kv_cap(
     bool fix_swa, int sliding_window, int swa_window) {
     if (!fix_swa) return sliding_window + 8192;

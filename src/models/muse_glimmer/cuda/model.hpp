@@ -208,6 +208,8 @@ public:
     int verify_argmax_max_rows = 0;
     MuseGlimmerT1ExactConfig t1_exact{};
     bool prefill_cpu_topk64_ = false;
+    int prefill_fast_mode = 0;
+    bool b_scale_ptr_set_ = false;
     int sm_count_ = 188;
 
     int inplace_max_trunc_ = 0;
@@ -271,6 +273,7 @@ public:
     __nv_bfloat16* d_lm_head_bf16 = nullptr;
     int lm_head_bf16_max_m_ = 0;
     float* d_logits_f32 = nullptr;
+    float* h_logits_pinned_ = nullptr;
     float* d_t1_argmax_v = nullptr;
     int32_t* d_t1_argmax_i = nullptr;
     float* d_verify_argmax_v = nullptr;

@@ -7,6 +7,7 @@
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/cpu_topk64.hpp"
 #include "sampling.hpp"
 #include "speculative_driver.hpp"
@@ -927,13 +928,16 @@ class OpenAIServer : public HttpServerBase {
             batch_prefill_enabled_compat(model_)
                 ? parse_prefill_coalesce_us(std::getenv("WARPGRID_MG_PREFILL_COALESCE_US"))
                 : 0;
+        const bool prefill_coalesce_adaptive =
+            prefill_coalesce_us > 0 &&
+            muse_glimmer_parse_prefill_coalesce_adaptive(std::getenv("WARPGRID_MG_PREFILL_COALESCE_ADAPTIVE"));
         const size_t prefill_coalesce_target = (size_t)std::max(
             1, std::min(max_slots, batch_prefill_max_seqs_compat(model_) > 0
                                        ? batch_prefill_max_seqs_compat(model_)
                                        : max_slots));
         if (prefill_coalesce_us > 0)
-            std::fprintf(stderr, "[warpgrid] prefill arrival coalesce_us=%d target=%zu\n",
-                         prefill_coalesce_us, prefill_coalesce_target);
+            std::fprintf(stderr, "[warpgrid] prefill arrival coalesce_us=%d target=%zu adaptive=%d\n",
+                         prefill_coalesce_us, prefill_coalesce_target, prefill_coalesce_adaptive ? 1 : 0);
 
         while (!stop_worker_) {
             {
@@ -1007,14 +1011,22 @@ class OpenAIServer : public HttpServerBase {
 #endif
                 if (prefill_coalesce_us > 0 && active.empty() && !pending_.empty() &&
                     pending_.size() < prefill_coalesce_target) {
-                    const auto deadline = std::chrono::steady_clock::now() +
-                                          std::chrono::microseconds(prefill_coalesce_us);
+                    const auto now_t0 = std::chrono::steady_clock::now();
+                    const auto full_deadline = now_t0 + std::chrono::microseconds(prefill_coalesce_us);
+                    const int probe_us =
+                        muse_glimmer_prefill_coalesce_probe_us(prefill_coalesce_us, prefill_coalesce_adaptive);
+                    auto cur_deadline = (prefill_coalesce_adaptive && pending_.size() == 1)
+                                            ? (now_t0 + std::chrono::microseconds(probe_us))
+                                            : full_deadline;
                     while (!stop_worker_ && pending_.size() < prefill_coalesce_target) {
                         const size_t seen = pending_.size();
-                        if (std::chrono::steady_clock::now() >= deadline) break;
-                        sched_cv_.wait_until(lk, deadline, [&]() {
+                        if (std::chrono::steady_clock::now() >= cur_deadline) break;
+                        sched_cv_.wait_until(lk, cur_deadline, [&]() {
                             return stop_worker_ || pending_.size() != seen;
                         });
+                        if (prefill_coalesce_adaptive && pending_.size() >= 2) {
+                            cur_deadline = full_deadline;
+                        }
                     }
                     if (stop_worker_) break;
                 }

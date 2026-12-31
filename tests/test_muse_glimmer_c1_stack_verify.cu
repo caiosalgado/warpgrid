@@ -2309,6 +2309,166 @@ void test_unified_v3_stack(cudaStream_t st, std::mt19937& rng) {
 
 } // namespace
 
+void test_prefill_fast_ttft_stack(cudaStream_t st, std::mt19937& rng) {
+    // 1. Register-cached bdim=832 mg_post_norm_res_pre_norm vs bdim=256 (T=186, D=6656)
+    {
+        const int T = 186;
+        const int D = 6656;
+        auto h_sub = rand_bf16((size_t)T * D, rng, 0.4f);
+        auto h_res = rand_bf16((size_t)T * D, rng, 0.4f);
+        auto h_pw = rand_bf16(D, rng, 0.25f);
+        auto h_nw = rand_bf16(D, rng, 0.25f);
+        auto* d_sub = dev_alloc_copy(h_sub);
+        auto* d_res0 = dev_alloc_copy(h_res);
+        auto* d_res1 = dev_alloc_copy(h_res);
+        auto* d_pw = dev_alloc_copy(h_pw);
+        auto* d_nw = dev_alloc_copy(h_nw);
+        __nv_bfloat16 *d_n0 = nullptr, *d_n1 = nullptr;
+        __half *d_h0 = nullptr, *d_h1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_n0, (size_t)T * D * 2));
+        CHECK_CUDA(cudaMalloc(&d_n1, (size_t)T * D * 2));
+        CHECK_CUDA(cudaMalloc(&d_h0, (size_t)T * D * 2));
+        CHECK_CUDA(cudaMalloc(&d_h1, (size_t)T * D * 2));
+
+        ink::launch_mg_post_norm_res_pre_norm(
+            d_sub, d_pw, d_res0, d_nw, d_n0, T, D, 1e-8f, 1e-5f, true, st, nullptr, d_h0, false);
+        ink::launch_mg_post_norm_res_pre_norm(
+            d_sub, d_pw, d_res1, d_nw, d_n1, T, D, 1e-8f, 1e-5f, true, st, nullptr, d_h1, true);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> hr0((size_t)T * D), hr1((size_t)T * D);
+        std::vector<__nv_bfloat16> hn0((size_t)T * D), hn1((size_t)T * D);
+        std::vector<__half> hh0((size_t)T * D), hh1((size_t)T * D);
+        CHECK_CUDA(cudaMemcpy(hr0.data(), d_res0, hr0.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hr1.data(), d_res1, hr1.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hn0.data(), d_n0, hn0.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hn1.data(), d_n1, hn1.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hh0.data(), d_h0, hh0.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hh1.data(), d_h1, hh1.size() * 2, cudaMemcpyDeviceToHost));
+
+        auto [cos_r, ma_r] = cosine_and_max_abs_bf16(hr0, hr1);
+        auto [cos_n, ma_n] = cosine_and_max_abs_bf16(hn0, hn1);
+        REQUIRE(cos_r > 0.999999 && ma_r < 0.004f);
+        REQUIRE(cos_n > 0.999999 && ma_n < 0.004f);
+        double max_hd = 0.0;
+        for (size_t i = 0; i < hh0.size(); ++i) {
+            max_hd = std::max(max_hd, std::fabs((double)__half2float(hh0[i]) - (double)__half2float(hh1[i])));
+        }
+        REQUIRE(max_hd < 0.002);
+
+        cudaFree(d_sub); cudaFree(d_res0); cudaFree(d_res1); cudaFree(d_pw); cudaFree(d_nw);
+        cudaFree(d_n0); cudaFree(d_n1); cudaFree(d_h0); cudaFree(d_h1);
+    }
+
+    // 2. 1-warp-per-head QK-norm + RoPE + KV write (RoPE + LUT, RoPE no-LUT, NoPE, SWA ring wrap)
+    {
+        const int T = 186;
+        const int Hq = 32;
+        const int Hkv = 2;
+        const int HD = 128;
+        const int kv_cap = 2048;
+        const int start_pos = 1980; // wraps across kv_cap=2048!
+        std::vector<float> h_inv(HD / 2);
+        for (int d = 0; d < HD / 2; ++d) {
+            h_inv[d] = (float)(1.0 / std::pow(500000.0, (double)(2 * d) / (double)HD));
+        }
+        auto* d_inv = dev_alloc_copy(h_inv);
+
+        for (int mode = 0; mode < 3; ++mode) {
+            const float theta = (mode == 2) ? 0.0f : 500000.0f;
+            const float* lut = (mode == 0) ? d_inv : nullptr;
+            auto h_q = rand_bf16((size_t)T * Hq * HD, rng, 0.5f);
+            auto h_k = rand_bf16((size_t)T * Hkv * HD, rng, 0.5f);
+            auto h_v = rand_bf16((size_t)T * Hkv * HD, rng, 0.5f);
+            auto* dq0 = dev_alloc_copy(h_q);
+            auto* dq1 = dev_alloc_copy(h_q);
+            auto* dk = dev_alloc_copy(h_k);
+            auto* dv = dev_alloc_copy(h_v);
+            __nv_bfloat16 *dkc0 = nullptr, *dvc0 = nullptr, *dkc1 = nullptr, *dvc1 = nullptr;
+            const size_t kv_elems = (size_t)kv_cap * Hkv * HD;
+            CHECK_CUDA(cudaMalloc(&dkc0, kv_elems * 2));
+            CHECK_CUDA(cudaMalloc(&dvc0, kv_elems * 2));
+            CHECK_CUDA(cudaMalloc(&dkc1, kv_elems * 2));
+            CHECK_CUDA(cudaMalloc(&dvc1, kv_elems * 2));
+            CHECK_CUDA(cudaMemsetAsync(dkc0, 0, kv_elems * 2, st));
+            CHECK_CUDA(cudaMemsetAsync(dvc0, 0, kv_elems * 2, st));
+            CHECK_CUDA(cudaMemsetAsync(dkc1, 0, kv_elems * 2, st));
+            CHECK_CUDA(cudaMemsetAsync(dvc1, 0, kv_elems * 2, st));
+
+            ink::launch_mg_qk_norm_rope_kv_write(
+                dq0, dk, dv, dkc0, dvc0, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, theta, 1e-5f, 1.15f, st, lut, false);
+            ink::launch_mg_qk_norm_rope_kv_write(
+                dq1, dk, dv, dkc1, dvc1, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, theta, 1e-5f, 1.15f, st, lut, true);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> q0(h_q.size()), q1(h_q.size());
+            std::vector<__nv_bfloat16> kc0(kv_elems), kc1(kv_elems), vc0(kv_elems), vc1(kv_elems);
+            CHECK_CUDA(cudaMemcpy(q0.data(), dq0, q0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(q1.data(), dq1, q1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(kc0.data(), dkc0, kv_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(kc1.data(), dkc1, kv_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(vc0.data(), dvc0, kv_elems * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(vc1.data(), dvc1, kv_elems * 2, cudaMemcpyDeviceToHost));
+
+            auto [cos_q, ma_q] = cosine_and_max_abs_bf16(q0, q1);
+            auto [cos_k, ma_k] = cosine_and_max_abs_bf16(kc0, kc1);
+            REQUIRE(cos_q > 0.999999 && ma_q < 0.008f);
+            REQUIRE(cos_k > 0.999999 && ma_k < 0.008f);
+            REQUIRE(count_bf16_bit_diffs(vc0, vc1) == 0);
+
+            cudaFree(dq0); cudaFree(dq1); cudaFree(dk); cudaFree(dv);
+            cudaFree(dkc0); cudaFree(dvc0); cudaFree(dkc1); cudaFree(dvc1);
+        }
+        cudaFree(d_inv);
+    }
+
+    // 3. Fast solo prefill TC attention (BQ=32 at T=186 & BQ=64 at T=416; SWA+wrap & Full) vs baseline
+    {
+        const int Hq = 32;
+        const int Hkv = 2;
+        const int HD = 128;
+        const int kv_cap = 2048;
+        auto h_kc = rand_bf16((size_t)kv_cap * Hkv * HD, rng, 0.35f);
+        auto h_vc = rand_bf16((size_t)kv_cap * Hkv * HD, rng, 0.35f);
+        auto* dkc = dev_alloc_copy(h_kc);
+        auto* dvc = dev_alloc_copy(h_vc);
+
+        double worst_cos = 1.0, worst_ma = 0.0;
+        for (int T : {186, 416}) {
+            auto h_q = rand_bf16((size_t)T * Hq * HD, rng, 0.35f);
+            auto h_g = rand_bf16((size_t)T * Hq * HD, rng, 0.5f);
+            auto* dq = dev_alloc_copy(h_q);
+            auto* dg = dev_alloc_copy(h_g);
+            __nv_bfloat16 *do0 = nullptr, *do1 = nullptr;
+            const size_t n_out = (size_t)T * Hq * HD;
+            CHECK_CUDA(cudaMalloc(&do0, n_out * 2));
+            CHECK_CUDA(cudaMalloc(&do1, n_out * 2));
+
+            for (int cfg_idx = 0; cfg_idx < 2; ++cfg_idx) {
+                const int start_pos = (cfg_idx == 0) ? 1950 : 0;
+                const int swa = (cfg_idx == 0) ? 2048 : 0;
+                ink::launch_mg_attn_gated(
+                    dq, dg, dkc, dvc, do0, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, swa, st, nullptr, 0, false);
+                ink::launch_mg_attn_gated(
+                    dq, dg, dkc, dvc, do1, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, swa, st, nullptr, 0, true);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                std::vector<__nv_bfloat16> o0(n_out), o1(n_out);
+                CHECK_CUDA(cudaMemcpy(o0.data(), do0, n_out * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(o1.data(), do1, n_out * 2, cudaMemcpyDeviceToHost));
+                auto [cos, ma] = cosine_and_max_abs_bf16(o0, o1);
+                worst_cos = std::min(worst_cos, cos);
+                worst_ma = std::max(worst_ma, ma);
+                REQUIRE(cos > 0.99999 && ma < 0.002f);
+            }
+            cudaFree(dq); cudaFree(dg); cudaFree(do0); cudaFree(do1);
+        }
+        cudaFree(dkc); cudaFree(dvc);
+        printf("[PASS] PREFILL_FAST_TTFT (reg-cached norm D=6656, 1-warp QK-RoPE SWA+wrap/NoPE, BQ=32/64 BK=32 solo prefill attn): "
+               "worst_cos=%.7f (>0.99999), worst_max_abs=%.6f (<0.002)\n", worst_cos, worst_ma);
+    }
+}
+
 int main() {
     cudaStream_t st = nullptr;
     CHECK_CUDA(cudaStreamCreate(&st));
@@ -2326,8 +2486,9 @@ int main() {
     test_gqa16_splitk_tc_attn(st, rng);
     test_unified_v2_micro_opts(st, rng);
     test_unified_v3_stack(st, rng);
+    test_prefill_fast_ttft_stack(st, rng);
 
     CHECK_CUDA(cudaStreamDestroy(st));
-    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 CUDA VERIFY TESTS PASSED!\n");
+    printf("ALL C1 WAVE 4 + C16 BATCH V1 + GQA16 TC ATTN + UNIFIED V2 + UNIFIED V3 + PREFILL_FAST CUDA VERIFY TESTS PASSED!\n");
     return 0;
 }
