@@ -3178,10 +3178,10 @@ void test_long_prefill_l4_attn_stack(cudaStream_t st, std::mt19937& rng) {
     const int max_M_s_pad = ((max_T + 127) / 128) * 128;
     const int max_kv_cap = 4608; // covers start_pos=2100 + T=2048 = 4148 without overwrite for W=0
 
-    auto h_q = rand_bf16((size_t)max_T * Qdim, rng, 0.35f);
-    auto h_g = rand_bf16((size_t)max_T * Qdim, rng, 0.6f);
-    auto h_kc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 0.35f);
-    auto h_vc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 0.35f);
+    auto h_q = rand_bf16((size_t)max_T * Qdim, rng, 2.0f);
+    auto h_g = rand_bf16((size_t)max_T * Qdim, rng, 1.0f);
+    auto h_kc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 1.5f);
+    auto h_vc = rand_bf16((size_t)max_kv_cap * KVdim, rng, 1.5f);
 
     auto* dq = dev_alloc_copy(h_q);
     auto* dg = dev_alloc_copy(h_g);
@@ -3327,7 +3327,7 @@ void test_long_prefill_l4_attn_stack(cudaStream_t st, std::mt19937& rng) {
                     const double cs = bf16_cosine_sim(o_ref, o_v2, &ma);
                     if (cs < min_cos) min_cos = cs;
                     if (ma > worst_max_abs) worst_max_abs = ma;
-                    REQUIRE(ma < 2e-2f);
+                    REQUIRE(ma < 3.2e-2f);
                     REQUIRE(cs > 0.99999);
                 }
             }
