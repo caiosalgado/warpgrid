@@ -171,3 +171,36 @@ Unsupported layers retain per-slot projections. The BF16 packing flag applies
 only to exact mode. Check the shutdown counter `nvfp4_layers` and compare
 quality separately. The CUDA model test measures logit drift and checks
 isolation by changing one sequence while holding the second fixed.
+
+## Concurrent developer replay
+
+Run against an idle Muse-Glimmer server with at least as many slots as clients.
+This optional diagnostic uses independent synthetic issue histories. The existing
+`bench_muse_sessions.py` benchmark covers staggered sessions with a shared prefix.
+
+```sh
+python3 -m bench.bench_muse_developers --model muse --developers 4 \
+  --base-url http://127.0.0.1:8888 --lines 128 --extra-lines 64 > replay.json
+```
+
+Each developer reads a ticket, requests a one-line fix after additional CI logs,
+then replays the original request byte for byte. All clients start each phase
+together and wait for the slowest response before the next phase. Set the model
+name to the served ID. Increase both line counts for long-context tests and
+check actual prompt lengths in the report against the server context limit.
+Use a fresh server for each cold comparison and keep the seed, client count,
+model, cache settings and generation budget fixed across runs.
+
+The command uses greedy decoding with reasoning disabled. A successful run
+requires overlapping requests from all clients in each phase, exact answers
+after stripping outer whitespace, normal stops and complete usage counters.
+Generated code is compared as text. Cache hits are observations, never required.
+The process exits nonzero on failure. A matching answer alone cannot certify KV
+or logit parity. A server may batch fewer requests than the client peak.
+
+Each phase reports output tokens per second over the entire wave, token-weighted
+prefix reuse, p95 latency and time to first visible content in seconds. The
+latter excludes empty responses, counted separately via `visible`. p95 uses
+nearest rank and equals the maximum for fewer than 20 clients. Row timestamps
+use the client's monotonic clock. The largest interval between nonempty stream
+deltas (`max_sse_gap_s`) includes reasoning and may span multiple tokens.
