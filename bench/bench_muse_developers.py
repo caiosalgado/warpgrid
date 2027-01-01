@@ -14,7 +14,7 @@ import time
 from bench.bench_muse_sessions import post_chat_sync
 
 
-def workload(developer, lines, extra, seed):
+def issue_history(developer, lines, extra, seed):
     """A private ticket followed by unrelated CI output. Never run generated code."""
     rng = random.Random(seed + developer)
     ticket = f"BUG-{7100 + developer}"
@@ -30,8 +30,13 @@ def workload(developer, lines, extra, seed):
         for i in range(lines + extra)
     ]
     base = header + "".join(log[:lines])
+    return ticket, limit, base, "".join(log[lines:])
+
+
+def workload(developer, lines, extra, seed):
+    ticket, limit, base, addition = issue_history(developer, lines, extra, seed)
     read = base + "\nGive only the issue ID and integer threshold separated by one space."
-    patch = base + "".join(log[lines:]) + (
+    patch = base + addition + (
         "\nImplement the issue from the beginning of this file. "
         "Give only one line of the form 'return duration_ms > N' with the correct "
         "integer literal. No markdown."

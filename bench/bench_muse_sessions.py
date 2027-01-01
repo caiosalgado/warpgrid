@@ -113,6 +113,8 @@ def post_chat_sync(
             looped |= bool(chunk.get("warpgrid_loop"))
             choices = chunk.get("choices") or []
             if choices:
+                if checked and (len(choices) != 1 or finish is not None):
+                    raise RuntimeError("Unexpected SSE choice or content after finish")
                 delta = choices[0].get("delta") or {}
                 tok_txt = (
                     (delta.get("content") or "")

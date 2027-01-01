@@ -204,3 +204,44 @@ latter excludes empty responses, counted separately via `visible`. p95 uses
 nearest rank and equals the maximum for fewer than 20 clients. Row timestamps
 use the client's monotonic clock. The largest interval between nonempty stream
 deltas (`max_sse_gap_s`) includes reasoning and may span multiple tokens.
+
+### Staggered developer capacity sweep
+
+Run this client against a dedicated Muse-Glimmer server. The following example
+sets illustrative per-stage budgets of 5 s for first visible text and 45 s for
+the full response. Choose budgets before collecting results.
+
+```sh
+python3 -m bench.bench_muse_capacity --model muse --levels 1 4 8 16 \
+  --stagger 0.25 --cycles 2 --seconds 60 --functions 24 --max-tokens 1024 \
+  --ttft-slo 5 --latency-slo 45 --energy-gpu 0 > capacity.json
+```
+
+Each closed-loop client starts after its own stagger delay. It completes at
+least the specified number of cycles and runs for at least the requested
+seconds, finishing the last cycle. A cycle reads a private issue, asks for a
+series of threshold functions, returns a local CI result in the conversation,
+then replays the first prompt. Histories rotate through 1x, 2x and 3x
+`--lines` per client and cycle. Increase `--functions` and `--max-tokens`
+together for longer output. Check actual lengths in the JSON. Keep room for
+all turns within the context window. The timeout is a socket timeout.
+
+The local test tool recognizes a literal `run_tests()` on the last line. It
+checks the restricted function syntax and tests each extracted threshold at
+the boundary and on both sides. It never imports or runs model code. A
+simulated delay of up to `--pause` seconds precedes CI feedback. This is a
+text-based tool protocol, independent of native tool calling.
+
+`--energy-gpu` requires Linux NVML on the same host as the server and takes
+a **physical** device index. Omit it on remote clients. The device counter
+includes idle time and other GPU activity across the entire level, including
+stagger and pauses. Missing or non-increasing requested counters abort the
+sweep. If a level fails to complete, the report retains earlier levels and
+marks the failed level incomplete. Without metering the energy fields are null.
+
+`highest_passing_level` stops at the first missed level. Each level requires
+all client requests to overlap at least once, correct answers and tests, and
+both p95 budgets met in every stage. A miss exits nonzero and is retained in
+the JSON. Levels share a server and may reuse prefixes. The result describes
+the sampled bursts and durations only. Inspect the actual overlap, generation
+lengths, cache fraction and pauses before interpreting it as sustained load.

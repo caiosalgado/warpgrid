@@ -4,7 +4,6 @@ import contextlib
 import http.server
 import io
 import json
-import re
 import threading
 import unittest
 from unittest.mock import patch
@@ -36,7 +35,9 @@ class DeveloperReplayTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(body)
                 prompt = body["messages"][0]["content"]
-                issue, limit = re.search(r"(BUG-\d+).*greater than (\d+)", prompt).groups()
+                header = prompt.splitlines()[0]
+                issue = header.partition("issue ")[2].partition(".")[0]
+                limit = header.partition("greater than ")[2].partition(" ")[0]
                 is_patch = "Implement" in prompt
                 answer = f"return duration_ms > {limit}" if is_patch else f"{issue} {limit}"
                 pair.wait()
@@ -115,6 +116,14 @@ class DeveloperReplayTest(unittest.TestCase):
         usage["total_tokens"] = 1
         with self.assertRaisesRegex(RuntimeError, "token accounting"):
             send()
+
+    def test_checked_stream_rejects_choices_after_finish(self):
+        for late in ({"finish_reason": "stop"}, {"delta": {"content": "late"}}):
+            events = [{"finish_reason": "length"}, late]
+            stream = "".join("data:" + json.dumps({"choices": [e]}) + "\n\n" for e in events)
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(stream.encode())):
+                with self.assertRaisesRegex(RuntimeError, "after finish"):
+                    replay.post_chat_sync("http://localhost", "muse", [], 32, 0, checked=True)
 
     def test_nearest_rank(self):
         self.assertEqual(replay.p95(range(1, 21)), 19)
