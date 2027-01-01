@@ -172,6 +172,42 @@ only to exact mode. Check the shutdown counter `nvfp4_layers` and compare
 quality separately. The CUDA model test measures logit drift and checks
 isolation by changing one sequence while holding the second fixed.
 
+## Coding quality under concurrent load with gBench
+
+For real programming questions use gBench's LiveCodeBench suite. Run the
+client with a matching tokenizer, the dataset available and gBench's code
+sandbox enabled. Use a trusted, isolated sandbox for generated programs.
+The example targets a dedicated server with 16 slots and reasoning off.
+Use a fresh output directory. Keep the full traces private.
+
+```sh
+set -eu
+export GBENCH_LCB_VERSION=release_v6 GBENCH_LCB_TEMPERATURE=0.2
+export GBENCH_LCB_INCLUDE_TEST_GEN=1 GBENCH_LCB_INCLUDE_SELF_REPAIR=0
+out=$(mktemp -d)
+for n in 4 16; do
+  gbench --evals-only --remote-endpoint http://127.0.0.1:8888/v1 \
+    --models muse --tokenizer "$TOKENIZER_DIR" --evals lcb --eval-limit 6 \
+    --max-output-tokens 2000 --eval-concurrency "$n" --sandboxes "$n" \
+    --results-dir "$out/c$n"
+done
+python3 -m bench.compare_muse_lcb "$out"/c4/*/eval_lcb_*.json "$out"/c16/*/eval_lcb_*.json
+```
+
+Use gBench with full sample traces and an eval limit plan. The check pairs
+question keys, messages and attempt numbers independently of completion
+order. It fails on missing attempts or mismatched inputs. A zero exit means
+the reports paired successfully. Inspect gBench's scores for **each** scenario
+and the number of truncated responses, even on successful runs. This small
+pilot uses two questions per scenario and ten draws per question. The 60
+draws are not 60 independent problems. Concurrency is a client limit. Duration
+includes transport and grading. Cache state, stochastic decoding and request
+order can affect results. For performance comparisons restart and warm the
+server identically and repeat in reverse order.
+
+The synthetic workloads below isolate cache behavior and request scheduling.
+They do not measure programming skill.
+
 ## Concurrent developer replay
 
 Run against an idle Muse-Glimmer server with at least as many slots as clients.

@@ -82,13 +82,11 @@ def client(args, dev, barrier):
         def ask(stage, prompt):
             history.append({"role": "user", "content": prompt})
             digest = hashlib.sha256(json.dumps(history, sort_keys=True).encode()).hexdigest()
-            start = time.monotonic()
             row = post_chat_sync(args.base_url, args.model, history, args.max_tokens, 0.0,
                                  timeout=args.timeout, checked=True)
-            end = time.monotonic()
             text = row.pop("text")
             history.append({"role": "assistant", "content": text})
-            row.update(developer=dev, cycle=cycle, stage=stage, start=start, end=end,
+            row.update(developer=dev, cycle=cycle, stage=stage,
                        prompt_sha256=digest, output_sha256=hashlib.sha256(text.encode()).hexdigest(),
                        passed=row["finish"] == "stop" and not row["looped"])
             rows.append(row)

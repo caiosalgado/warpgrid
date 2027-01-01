@@ -83,7 +83,7 @@ class DeveloperReplayTest(unittest.TestCase):
                                    (expected, "length", False), (expected, "stop", True)):
             with self.subTest(text=text, finish=finish, loop=loop):
                 row = dict(text=text, finish=finish, looped=loop, prompt_tokens=100,
-                           cached_tokens=0, completion_tokens=5, wall=1.0,
+                           cached_tokens=0, completion_tokens=5, start=2, end=3, wall=1.0,
                            visible_ttft=0.1 if text else None, max_gap=None)
                 output = io.StringIO()
                 with patch.object(replay, "post_chat_sync", side_effect=lambda *a, **kw: row.copy()):
@@ -112,6 +112,7 @@ class DeveloperReplayTest(unittest.TestCase):
 
         row = send()
         self.assertEqual(row["text"], " answer")
+        self.assertEqual((row["start"], row["end"], row["wall"]), (0, 6, 6))
         self.assertEqual((row["ttft"], row["visible_ttft"]), (1, 5))
         usage["total_tokens"] = 1
         with self.assertRaisesRegex(RuntimeError, "token accounting"):
@@ -128,3 +129,13 @@ class DeveloperReplayTest(unittest.TestCase):
     def test_nearest_rank(self):
         self.assertEqual(replay.p95(range(1, 21)), 19)
         self.assertIsNone(replay.p95([None]))
+
+    def test_conflicting_usage_after_stop(self):
+        usage = dict(prompt_tokens=10, completion_tokens=1, total_tokens=11,
+                     prompt_tokens_details={"cached_tokens": 0})
+        events = [{"choices": [{"finish_reason": "stop"}]}, {"usage": usage},
+                  {"usage": dict(usage, prompt_tokens=20, total_tokens=21)}]
+        stream = "".join("data:" + json.dumps(e) + "\n\n" for e in events) + "data:[DONE]\n\n"
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(stream.encode())):
+            with self.assertRaisesRegex(RuntimeError, "Conflicting SSE usage"):
+                replay.post_chat_sync("http://localhost", "muse", [], 32, 0, checked=True)

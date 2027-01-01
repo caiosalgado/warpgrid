@@ -108,6 +108,11 @@ def post_chat_sync(
             chunk = json.loads(data)
             if chunk.get("error"):
                 raise RuntimeError(f"SSE error response: {chunk['error']}")
+            if checked and chunk.get("usage") is not None:
+                if not isinstance(chunk["usage"], dict) or not chunk["usage"]:
+                    raise RuntimeError("Malformed SSE usage")
+                if usage and chunk["usage"] != usage:
+                    raise RuntimeError("Conflicting SSE usage")
             if chunk.get("usage"):
                 usage = chunk["usage"]
             looped |= bool(chunk.get("warpgrid_loop"))
@@ -139,7 +144,8 @@ def post_chat_sync(
         raise RuntimeError("Incomplete SSE stream: missing [DONE] terminator")
     if not usage or "completion_tokens" not in usage:
         raise RuntimeError("Incomplete SSE stream: missing usage payload")
-    wall = time.monotonic() - t0
+    end = time.monotonic()
+    wall = end - t0
     if checked:
         prompt = usage.get("prompt_tokens")
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
@@ -152,6 +158,7 @@ def post_chat_sync(
     elif ttft is None:
         ttft = wall
     return {
+        **({"start": t0, "end": end} if checked else {}),
         "wall": wall,
         "ttft": ttft,
         "prompt_tokens": usage.get("prompt_tokens", 0),

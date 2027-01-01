@@ -9,7 +9,6 @@ import json
 import math
 import random
 import threading
-import time
 
 from bench.bench_muse_sessions import post_chat_sync
 
@@ -57,12 +56,10 @@ def request(args, developer, task, barrier):
     prompt, expected = task
     messages = [{"role": "user", "content": prompt}]
     barrier.wait(timeout=30)
-    start = time.monotonic()
     result = post_chat_sync(args.base_url, args.model, messages, args.max_tokens,
                             0.0, timeout=args.timeout, checked=True)
-    end = time.monotonic()
     text = result.pop("text")
-    return dict(result, developer=developer, start=start, end=end,
+    return dict(result, developer=developer,
                 prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 output_sha256=hashlib.sha256(text.encode()).hexdigest(),
                 passed=(result["finish"] == "stop" and not result["looped"]

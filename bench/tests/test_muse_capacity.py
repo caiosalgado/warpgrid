@@ -38,7 +38,7 @@ class CapacityTest(unittest.TestCase):
                 self.assertIn("CI result PASS", messages[-1]["content"])
                 answer = f"{ticket} PASS"
             return dict(text=answer, cached_tokens=40, prompt_tokens=100, completion_tokens=5,
-                        wall=2, visible_ttft=1, finish="stop", looped=False, max_gap=None)
+                        start=len(sizes)*3, end=len(sizes)*3+2, wall=2, visible_ttft=1, finish="stop", looped=False, max_gap=None)
 
         meter = Mock()
         meter.read.side_effect = [10, 2010, 2010, 4010]
